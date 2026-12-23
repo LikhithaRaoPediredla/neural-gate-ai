@@ -86,3 +86,7 @@ All of these need the admin token.
 - **Promoting:** `POST /api/teams/{id}/prompts/{name}/promote` makes a version live in every gateway worker at once, without a deploy. Promoting an older version rolls back.
 - **Datasets:** `PUT /api/teams/{id}/datasets`. Each case has variables, an optional input, the expected answer and a check: `contains`, `exact`, `json` or `judge` (a model compares the meaning).
 - **Evaluations:** `POST /api/teams/{id}/evals` with versions and models. `GET /api/teams/{id}/evals/{run_id}` compares accuracy, median latency and cost for each version and model. Runs go through the gateway, so they use the team's budget and appear in its traces. An answer from a fallback model is not counted for the model being compared.
+
+## Dashboard
+
+Open `/admin` and sign in with `ADMIN_API_TOKEN`. It shows latency (p50 and p95), error rate, traffic, spend by team and cache hit rate; lists traces with every provider that was tried; and manages teams, limits, keys, routes, prompts and evaluations.

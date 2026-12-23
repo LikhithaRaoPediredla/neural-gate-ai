@@ -24,6 +24,14 @@ class EvalTeamCreate(BaseModel):
     blocked_topics: list[str] | None = None
 
 
+class TeamUpdate(BaseModel):
+    """Only the fields that are sent change; null removes a limit."""
+
+    budget_inr: float | None = Field(default=None, ge=0)
+    token_budget: int | None = Field(default=None, ge=0)
+    blocked_topics: list[str] = Field(default_factory=list)
+
+
 class TeamCreated(BaseModel):
     team_id: int
     name: str
@@ -36,6 +44,7 @@ class TeamSummary(BaseModel):
     budget_inr: float | None
     token_budget: int | None
     blocked_topics: list[str]
+    routes: dict[str, str] = Field(default_factory=dict)
 
 
 class PolicyUpdate(BaseModel):

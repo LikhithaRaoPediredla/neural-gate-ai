@@ -3,7 +3,14 @@
 from fastapi import APIRouter, Depends
 
 from neural_gate.control_plane.api.dependencies import get_team_service, require_admin
-from neural_gate.control_plane.schemas import KeyCreate, PolicyUpdate, TeamCreate, TeamCreated, TeamSummary
+from neural_gate.control_plane.schemas import (
+    KeyCreate,
+    PolicyUpdate,
+    TeamCreate,
+    TeamCreated,
+    TeamSummary,
+    TeamUpdate,
+)
 from neural_gate.control_plane.services.team_service import TeamService
 
 router = APIRouter(prefix="/api/teams", tags=["Teams"], dependencies=[Depends(require_admin)])
@@ -17,6 +24,13 @@ async def create_team(data: TeamCreate, service: TeamService = Depends(get_team_
 @router.get("")
 async def list_teams(service: TeamService = Depends(get_team_service)) -> list[TeamSummary]:
     return await service.list_teams()
+
+
+@router.patch("/{team_id}", status_code=204)
+async def update_team(
+    team_id: int, data: TeamUpdate, service: TeamService = Depends(get_team_service)
+) -> None:
+    await service.update_team(team_id, data)
 
 
 @router.post("/{team_id}/keys", status_code=201)

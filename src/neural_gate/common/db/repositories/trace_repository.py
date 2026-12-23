@@ -1,6 +1,6 @@
 """Queries for request traces."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import Float, case, cast, func
@@ -31,6 +31,11 @@ _METRICS = (
 )
 
 
+def _in_period(statement: Any, since: datetime, team_id: int | None) -> Any:
+    statement = statement.where(col(Trace.created_at) >= since)
+    return statement if team_id is None else statement.where(col(Trace.team_id) == team_id)
+
+
 class TraceRepository:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
@@ -39,17 +44,25 @@ class TraceRepository:
         """Insert traces, ignoring any already stored: the queue can deliver one twice."""
         await self.session.execute(insert(Trace).on_conflict_do_nothing(index_elements=["request_id"]), rows)
 
-    async def totals(self, since: datetime) -> dict[str, Any]:
-        statement = select(*_METRICS).where(col(Trace.created_at) >= since)
+    async def totals(self, since: datetime, team_id: int | None = None) -> dict[str, Any]:
+        statement = _in_period(select(*_METRICS), since, team_id)
         return dict((await self.session.execute(statement)).mappings().one())
 
-    async def by_team(self, since: datetime) -> list[dict[str, Any]]:
+    async def by_team(self, since: datetime, team_id: int | None = None) -> list[dict[str, Any]]:
+        columns = (col(Trace.team_id), func.max(col(Trace.team_name)).label("team_name"))
         statement = (
-            select(col(Trace.team_id), func.max(col(Trace.team_name)).label("team_name"), *_METRICS)
-            .where(col(Trace.created_at) >= since)
+            _in_period(select(*columns, *_METRICS), since, team_id)
             .group_by(col(Trace.team_id))
             .order_by(func.sum(col(Trace.cost_micro_inr)).desc())
         )
+        return [dict(row) for row in (await self.session.execute(statement)).mappings()]
+
+    async def over_time(
+        self, since: datetime, bucket: timedelta, team_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        """Metrics for each time bucket that has traffic. Buckets are counted from ``since``."""
+        start = func.date_bin(bucket, col(Trace.created_at), since).label("start")
+        statement = _in_period(select(start, *_METRICS), since, team_id).group_by(start).order_by(start)
         return [dict(row) for row in (await self.session.execute(statement)).mappings()]
 
     async def recent(

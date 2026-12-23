@@ -9,7 +9,7 @@ from neural_gate.common.db.repositories.team_repository import TeamRepository
 from neural_gate.common.db.tables import ApiKey, Team
 from neural_gate.common.pricing import MICRO_PER_INR
 from neural_gate.common.schemas.policy import DEFAULT_ROUTE, Strategy
-from neural_gate.control_plane.schemas import TeamCreate, TeamCreated, TeamSummary
+from neural_gate.control_plane.schemas import TeamCreate, TeamCreated, TeamSummary, TeamUpdate
 
 VISIBLE_KEY_CHARS = len(KEY_PREFIX) + 4
 
@@ -21,11 +21,10 @@ class TeamService:
 
     async def create_team(self, data: TeamCreate) -> TeamCreated:
         """Create a team with its default route and first key, in one transaction."""
-        budget = None if data.budget_inr is None else round(data.budget_inr * MICRO_PER_INR)
         team = await self._teams.add_team(
             Team(
                 name=data.name,
-                budget_micro_inr=budget,
+                budget_micro_inr=_to_micro(data.budget_inr),
                 token_budget=data.token_budget,
                 blocked_topics=data.blocked_topics,
             )
@@ -35,6 +34,21 @@ class TeamService:
         await self._session.commit()
         logger.bind(team_id=team.id).info("Team created")
         return TeamCreated(team_id=team.id, name=team.name, api_key=key)
+
+    async def update_team(self, team_id: int, data: TeamUpdate) -> None:
+        """Change limits. Gateways notice within seconds, when their cached team expires."""
+        team = await self._teams.get_team(team_id)
+        if team is None:
+            raise TeamNotFoundError(f"Team {team_id} does not exist")
+        changes = data.model_dump(exclude_unset=True)
+        if "budget_inr" in changes:
+            team.budget_micro_inr = _to_micro(changes["budget_inr"])
+        if "token_budget" in changes:
+            team.token_budget = changes["token_budget"]
+        if "blocked_topics" in changes:
+            team.blocked_topics = changes["blocked_topics"]
+        self._session.add(team)
+        await self._session.commit()
 
     async def create_key(self, team_id: int, rpm: int | None) -> str:
         await self._require_team(team_id)
@@ -48,6 +62,7 @@ class TeamService:
         await self._session.commit()
 
     async def list_teams(self) -> list[TeamSummary]:
+        routes = await self._teams.list_policies()
         return [
             TeamSummary(
                 team_id=team.id,
@@ -55,6 +70,7 @@ class TeamService:
                 budget_inr=None if team.budget_micro_inr is None else team.budget_micro_inr / MICRO_PER_INR,
                 token_budget=team.token_budget,
                 blocked_topics=team.blocked_topics,
+                routes=routes.get(team.id, {}),
             )
             for team in await self._teams.list_teams()
         ]
@@ -74,3 +90,7 @@ class TeamService:
     async def _require_team(self, team_id: int) -> None:
         if await self._teams.get_team(team_id) is None:
             raise TeamNotFoundError(f"Team {team_id} does not exist")
+
+
+def _to_micro(rupees: float | None) -> int | None:
+    return None if rupees is None else round(rupees * MICRO_PER_INR)

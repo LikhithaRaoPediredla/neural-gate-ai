@@ -79,3 +79,35 @@ def test_traces_match_what_clients_were_told(admin):
     assert (row["requests"], row["rejected"], row["errors"], row["tokens"]) == (5, 1, 0, told)
     assert row["spend_inr"] > 0
     assert row["p95_ms"] >= row["p50_ms"] > 0
+
+
+def test_timeseries_agrees_with_the_totals(admin):
+    query = {"hours": 24}
+    points = admin.get("/api/stats/timeseries", params=query).json()["points"]
+    totals = admin.get("/api/stats", params=query).json()["totals"]
+    assert 0 < len(points) <= 61
+    assert sum(p["requests"] for p in points) == pytest.approx(totals["requests"], rel=0.05)
+    team = admin.get("/api/stats", params=query).json()["teams"][0]
+    one = admin.get("/api/stats", params={**query, "team_id": team["team_id"]}).json()
+    assert [t["team_id"] for t in one["teams"]] == [team["team_id"]]
+
+
+def test_limits_can_be_changed_and_removed(admin):
+    team = admin.post("/api/teams", json={"name": f"team-{uuid.uuid4().hex[:8]}", "budget_inr": 5}).json()
+    path = f"/api/teams/{team['team_id']}"
+
+    def current() -> dict:
+        return next(t for t in admin.get("/api/teams").json() if t["team_id"] == team["team_id"])
+
+    assert admin.patch(path, json={"blocked_topics": ["politics"]}).status_code == 204
+    assert (current()["budget_inr"], current()["blocked_topics"]) == (5, ["politics"])
+    assert admin.patch(path, json={"budget_inr": None}).status_code == 204
+    assert (current()["budget_inr"], current()["routes"]) == (None, {"default": "cheapest"})
+
+
+def test_dashboard_is_served_with_a_strict_policy():
+    page = httpx.get(f"{BASE_URL}/admin", follow_redirects=True, timeout=30)
+    assert page.status_code == 200
+    assert "default-src 'self'" in page.headers["content-security-policy"]
+    script = httpx.get(f"{BASE_URL}/admin/app.js", timeout=30)
+    assert "javascript" in script.headers["content-type"]

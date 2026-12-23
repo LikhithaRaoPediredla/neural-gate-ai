@@ -45,6 +45,13 @@ class TeamRepository:
             )
         )
 
+    async def list_policies(self) -> dict[int, dict[str, str]]:
+        """Routes and strategies of every team."""
+        policies: dict[int, dict[str, str]] = {}
+        for policy in (await self.session.exec(select(RoutingPolicy))).all():
+            policies.setdefault(policy.team_id, {})[policy.route] = policy.strategy
+        return policies
+
     async def get_context_by_key_hash(self, key_hash: str) -> TeamContext | None:
         """Resolve an active key to its team, limits and routes."""
         statement = (

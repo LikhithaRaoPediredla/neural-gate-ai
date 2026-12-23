@@ -1,0 +1,13 @@
+# List prices in USD per million tokens, checked on 23 December 2026.
+# Free-tier calls are still charged at list price so team budgets stay meaningful.
+#   Anthropic: https://platform.claude.com/docs/en/about-claude/pricing (prompts up to 100K tokens)
+#   Gemini:    https://aistudio.google.com/docs/pricing
+#   Groq:      https://console.groq.com/docs/models
+inr_per_usd: 92.8 # fixed on purpose, so the same usage always costs the same
+models:
+  claude-haiku-5-5: { input: 0.10, output: 0.50 }
+  claude-sonnet-5-6: { input: 2.00, output: 10.00 }
+  gemini-2.5-flash-lite: { input: 0.10, output: 0.40 }
+  openai/gpt-oss-120b: { input: 0.33, output: 0.71 }
+  mock-a-small: { input: 0.10, output: 0.40 }
+  mock-b-large: { input: 1.00, output: 4.00 }

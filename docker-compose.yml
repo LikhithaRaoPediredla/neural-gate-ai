@@ -1,0 +1,102 @@
+name: neural-gate
+
+x-app: &app
+  image: neural-gate-ai:local
+  build: { context: ., target: runtime }
+  restart: unless-stopped
+  env_file: [{ path: .env, required: false }]
+
+x-env: &env
+  ENVIRONMENT: ${ENVIRONMENT:-DEV}
+  DB_SERVER: postgres
+  DB_PORT: 5432
+  DB_USER: neural_gate
+  DB_PASSWORD: ${DB_PASSWORD:-neural_gate_dev}
+  DB_NAME: neural_gate
+  REDIS_URL: redis://redis:6379/0
+  ENABLE_MOCK_PROVIDERS: ${ENABLE_MOCK_PROVIDERS:-true}
+  EVAL_HOOKS_ENABLED: ${EVAL_HOOKS_ENABLED:-true}
+  ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-}
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: neural_gate
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-neural_gate_dev}
+      POSTGRES_DB: neural_gate
+    volumes: [postgres-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U neural_gate -d neural_gate"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: [redis-data:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    <<: *app
+    restart: "no"
+    environment: { <<: *env, SERVICE_NAME: migrate }
+    command: ["alembic", "upgrade", "head"]
+    healthcheck: { disable: true }
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  gateway:
+    <<: *app
+    environment: { <<: *env, SERVICE_NAME: gateway }
+    command:
+      - uvicorn
+      - neural_gate.gateway.main:app
+      - --host=0.0.0.0
+      - --port=8080
+      - --workers=${GATEWAY_WORKERS:-2}
+      - --no-access-log
+      - --timeout-graceful-shutdown=20
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+  control-plane:
+    <<: *app
+    environment: { <<: *env, SERVICE_NAME: control-plane }
+    command: ["uvicorn", "neural_gate.control_plane.main:app", "--host=0.0.0.0", "--port=8080", "--no-access-log"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+  caddy:
+    build: { context: ., dockerfile: infra/caddy.Dockerfile }
+    restart: unless-stopped
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    ports: ["${HTTP_PORT:-8080}:80"]
+    depends_on:
+      gateway: { condition: service_healthy }
+      control-plane: { condition: service_healthy }
+
+  tests:
+    profiles: [test]
+    build: { context: ., target: test }
+    environment:
+      BASE_URL: http://caddy
+      REDIS_URL: redis://redis:6379/1
+      ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-}
+    command: ["pytest", "-q", "-m", "stack"]
+    depends_on:
+      caddy: { condition: service_started }
+
+volumes:
+  postgres-data:
+  redis-data:

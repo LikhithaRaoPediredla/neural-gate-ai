@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local reference projects (never commit)
+/cert*
+
+# IDE
+.idea/

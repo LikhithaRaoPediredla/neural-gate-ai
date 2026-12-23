@@ -1,0 +1,12 @@
+*
+!pyproject.toml
+!poetry.lock
+!README.md
+!alembic.ini
+!config
+!infra
+!migrations
+!src
+!tests
+**/__pycache__
+**/.pytest_cache

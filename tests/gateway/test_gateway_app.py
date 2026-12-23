@@ -1,0 +1,230 @@
+"""The gateway app end to end, with fake providers and Redis."""
+
+import json
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from neural_gate.common.core.config import Settings
+from neural_gate.gateway import pipeline as pipeline_module
+from neural_gate.gateway.auth import Authenticator
+from neural_gate.gateway.main import create_app
+from neural_gate.gateway.pipeline import ChatPipeline
+from neural_gate.gateway.providers.base import ProviderError
+from neural_gate.gateway.routing.executor import Executor
+from neural_gate.gateway.routing.policy import LatencyTracker, Router
+from tests.gateway.fakes import FakeRedis, ScriptedProvider
+
+BODY = {"model": "auto", "messages": [{"role": "user", "content": "Hello there"}]}
+AUTH = {"Authorization": "Bearer good"}
+
+
+def unavailable() -> ProviderError:
+    return ProviderError("down", status=503)
+
+
+@pytest.fixture
+def traces(monkeypatch):
+    seen = []
+    original = ChatPipeline._finish
+
+    def spy(trace, *args, **kwargs):
+        original(trace, *args, **kwargs)
+        seen.append(trace)
+
+    monkeypatch.setattr(ChatPipeline, "_finish", staticmethod(spy))
+    return seen
+
+
+@pytest.fixture
+def make_client(specs, prices, team, monkeypatch, traces):
+    monkeypatch.setattr(pipeline_module, "cost_micro_inr", lambda *_: 7)
+
+    def _make(**overrides) -> tuple[AsyncClient, dict[str, ScriptedProvider]]:
+        providers = {s.name: overrides.pop(s.name, ScriptedProvider(s.name)) for s in specs}
+        defaults = {"retry_base_delay_seconds": 0, "breaker_failure_threshold": 3}
+        settings = Settings(_env_file=None, **{**defaults, **overrides})
+        latency = LatencyTracker()
+
+        async def loader(_):
+            return team
+
+        app = create_app()
+        app.state.authenticator = Authenticator(loader)
+        app.state.router = Router(specs, prices, latency)
+        app.state.pipeline = ChatPipeline(
+            app.state.router, Executor(providers, FakeRedis(), latency, settings)
+        )
+        return AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers=AUTH), providers
+
+    return _make
+
+
+def sse(text: str) -> list:
+    data = [line[6:] for line in text.splitlines() if line.startswith("data: ")]
+    return [item if item == "[DONE]" else json.loads(item) for item in data]
+
+
+async def test_completion_shape_and_headers(make_client, traces):
+    client, _ = make_client()
+    response = await client.post("/v1/chat/completions", json=BODY)
+    body = response.json()
+    assert response.status_code == 200
+    assert body["object"] == "chat.completion"
+    assert body["model"] == "alpha-model"
+    assert body["choices"][0]["message"]["content"] == "hello from alpha"
+    assert body["usage"] == {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+    assert response.headers["x-tomato-provider"] == "alpha"
+    assert response.headers["x-tomato-fallback"] == "false"
+    assert traces[0].cost_micro_inr == 7
+    assert traces[0].request_id
+
+
+async def test_stream_order_and_optional_usage(make_client, traces):
+    client, _ = make_client()
+    plain = sse((await client.post("/v1/chat/completions", json={**BODY, "stream": True})).text)
+    assert plain[0]["choices"][0]["delta"]["role"] == "assistant"
+    text = [e["choices"][0]["delta"].get("content", "") for e in plain[1:-1]]
+    assert "".join(text) == "hellofromalpha"
+    assert plain[-2]["choices"][0]["finish_reason"] == "stop"
+    assert plain[-1] == "[DONE]"
+
+    body = {**BODY, "stream": True, "stream_options": {"include_usage": True}}
+    with_usage = sse((await client.post("/v1/chat/completions", json=body)).text)
+    assert with_usage[-2]["choices"] == []
+    assert with_usage[-2]["usage"]["total_tokens"] == 15
+    assert [t.prompt_tokens for t in traces] == [10, 10]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_falls_back_after_one_retry(make_client, traces, stream):
+    client, providers = make_client(alpha=ScriptedProvider("alpha", unavailable()))
+    response = await client.post("/v1/chat/completions", json={**BODY, "stream": stream})
+    assert response.status_code == 200
+    assert response.headers["x-tomato-provider"] == "gamma"
+    assert response.headers["x-tomato-fallback"] == "true"
+    assert providers["alpha"].calls == 2
+    assert [a["provider"] for a in traces[0].attempts] == ["alpha", "gamma"]
+
+
+async def test_a_brief_failure_is_absorbed_by_the_retry(make_client):
+    client, _ = make_client(alpha=ScriptedProvider("alpha", unavailable(), "recovered"))
+    response = await client.post("/v1/chat/completions", json=BODY)
+    assert response.headers["x-tomato-provider"] == "alpha"
+
+
+async def test_long_retry_after_skips_the_retry(make_client):
+    limited = ProviderError("limited", status=429, retry_after=30)
+    client, providers = make_client(alpha=ScriptedProvider("alpha", limited))
+    response = await client.post("/v1/chat/completions", json=BODY)
+    assert response.headers["x-tomato-provider"] == "gamma"
+    assert providers["alpha"].calls == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_timeouts_fall_back_without_retrying(make_client, stream):
+    client, providers = make_client(
+        alpha=ScriptedProvider("alpha", hang=True),
+        provider_total_timeout_seconds=0.05,
+        provider_first_token_timeout_seconds=0.05,
+    )
+    response = await client.post("/v1/chat/completions", json={**BODY, "stream": stream})
+    assert response.headers["x-tomato-provider"] == "gamma"
+    assert providers["alpha"].calls == 1
+
+
+async def test_open_breaker_skips_the_provider(make_client, traces):
+    client, providers = make_client(alpha=ScriptedProvider("alpha", unavailable()))
+    for _ in range(4):
+        assert (await client.post("/v1/chat/completions", json=BODY)).status_code == 200
+    assert providers["alpha"].calls == 6  # three requests of two attempts, then skipped
+    assert traces[-1].attempts[0]["outcome"] == "breaker_open"
+
+
+@pytest.mark.parametrize("name", ["alpha", "beta", "gamma"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_requests_succeed_with_any_provider_failed_by_chaos(make_client, name, stream):
+    client, providers = make_client()
+    headers = {"X-Tomato-Chaos": f"fail-provider={name}"}
+    for _ in range(6):
+        body = {**BODY, "model": f"{name}-model", "stream": stream}
+        response = await client.post("/v1/chat/completions", json=body, headers=headers)
+        assert response.status_code == 200
+        assert response.headers["x-tomato-provider"] != name
+    assert providers[name].calls == 0
+
+
+async def test_chaos_does_not_open_the_real_breaker(make_client):
+    client, _ = make_client()
+    for _ in range(5):
+        await client.post(
+            "/v1/chat/completions", json=BODY, headers={"X-Tomato-Chaos": "fail-provider=alpha"}
+        )
+    response = await client.post("/v1/chat/completions", json=BODY)
+    assert response.headers["x-tomato-provider"] == "alpha"
+
+
+async def test_open_breakers_never_cause_an_outage_on_their_own(make_client):
+    broken = {n: ScriptedProvider(n, *[unavailable()] * 6, "back") for n in ("alpha", "beta", "gamma")}
+    client, _ = make_client(**broken)
+    for _ in range(3):
+        assert (await client.post("/v1/chat/completions", json=BODY)).status_code == 503
+    response = await client.post("/v1/chat/completions", json=BODY)
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "back"
+
+
+async def test_all_providers_down_gives_a_clear_503(make_client, traces):
+    client, _ = make_client(**{n: ScriptedProvider(n, unavailable()) for n in ("alpha", "beta", "gamma")})
+    response = await client.post("/v1/chat/completions", json=BODY)
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "all_providers_failed"
+    assert traces[0].status == "error"
+
+
+async def test_request_rejected_by_every_provider_is_a_400(make_client):
+    bad = ProviderError("bad image", status=400)
+    client, providers = make_client(**{n: ScriptedProvider(n, bad) for n in ("alpha", "beta", "gamma")})
+    for _ in range(5):
+        response = await client.post("/v1/chat/completions", json=BODY)
+        assert response.status_code == 400
+        assert response.json()["error"]["message"] == "bad image"
+    assert providers["alpha"].calls == 5  # never retried, and the breaker stays closed
+
+
+async def test_interrupted_stream_reports_an_error_without_done(make_client, traces):
+    client, providers = make_client(alpha=ScriptedProvider("alpha", fail_after_first=unavailable()))
+    events = sse((await client.post("/v1/chat/completions", json={**BODY, "stream": True})).text)
+    assert events[-1]["error"]["code"] == "stream_interrupted"
+    assert providers["alpha"].closed_streams == 1
+    assert traces[0].status == "error"
+    assert traces[0].usage_estimated
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"messages": BODY["messages"]},
+        {"model": "auto", "messages": []},
+        {"model": "auto", "messages": [{"role": "alien", "content": "x"}]},
+        {**BODY, "n": 2},
+    ],
+)
+async def test_invalid_requests_use_the_openai_error_format(make_client, body):
+    client, _ = make_client()
+    response = await client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+
+
+async def test_missing_key_is_rejected_before_the_body_is_checked(make_client):
+    client, _ = make_client()
+    response = await client.post("/v1/chat/completions", json={}, headers={"Authorization": ""})
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "invalid_api_key"
+
+
+async def test_models_list_includes_auto(make_client):
+    client, _ = make_client()
+    ids = [m["id"] for m in (await client.get("/v1/models")).json()["data"]]
+    assert ids == ["auto", "alpha-model", "beta-model", "gamma-model"]

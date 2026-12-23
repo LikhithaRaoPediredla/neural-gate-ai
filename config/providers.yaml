@@ -1,0 +1,52 @@
+# Providers in default fallback order. A provider is enabled only when its API key is set.
+# quality: 0-100 rank used by the best_quality policy.
+# typical_latency_ms: starting estimate for the fastest policy, replaced by measured latency.
+providers:
+  - name: anthropic
+    type: anthropic
+    api_key_setting: anthropic_api_key
+    models:
+      # Thinking is off for Haiku: the OpenAI format cannot carry thinking blocks back,
+      # and thinking tokens would use up a small max_tokens before any text appears.
+      - id: claude-haiku-5-5
+        quality: 80
+        typical_latency_ms: 900
+        params: { thinking: { type: disabled } }
+      # Thinking cannot be turned off here, so small max_tokens values are raised.
+      - id: claude-sonnet-5-6
+        quality: 95
+        typical_latency_ms: 1800
+        min_max_tokens: 2048
+        forced_tool_choice: false
+        params: { output_config: { effort: low } }
+
+  - name: gemini
+    type: openai_compatible
+    base_url: https://generativelanguage.googleapis.com/v1beta/openai
+    api_key_setting: gemini_api_key
+    models:
+      - id: gemini-2.5-flash-lite
+        quality: 60
+        typical_latency_ms: 700
+        params: { reasoning_effort: none }
+
+  - name: groq
+    type: openai_compatible
+    base_url: https://api.groq.com/openai/v1
+    api_key_setting: groq_api_key
+    models:
+      - id: openai/gpt-oss-120b
+        quality: 75
+        typical_latency_ms: 400
+        params: { reasoning_effort: low }
+
+# Used instead of the list above when ENABLE_MOCK_PROVIDERS=true. Refused in production.
+mock_providers:
+  - name: mock-a
+    type: mock
+    models:
+      - { id: mock-a-small, quality: 60, typical_latency_ms: 50 }
+  - name: mock-b
+    type: mock
+    models:
+      - { id: mock-b-large, quality: 90, typical_latency_ms: 100 }

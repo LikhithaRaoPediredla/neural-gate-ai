@@ -72,3 +72,7 @@ The cache reuses an answer when the same team asks the same question in the same
 A request about a blocked topic gets a 400 with `code: blocked_topic`. All user messages are checked, in any language the embedding model supports, including Hindi. Naming the topic or a very high similarity blocks at once, a very low similarity passes, and a small model decides the rest. If that model is unavailable, a similarity threshold decides, which is less accurate. System prompts, tool results and model answers are not checked.
 
 The small-model checks are logged and not charged to the team.
+
+## JSON answers
+
+With `response_format` set to `json_object` or `json_schema`, the gateway checks the answer. An invalid one gets a single repair attempt, and both attempts are charged. If the repair also fails, the request ends with a 502 and `code: invalid_json_output`, so clients never receive invalid JSON. Streamed JSON is sent once it has been checked.

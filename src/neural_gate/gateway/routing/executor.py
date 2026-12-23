@@ -36,7 +36,7 @@ class Execution:
 
     @property
     def fallback(self) -> bool:
-        return len(self.attempts) > 1
+        return any(attempt["outcome"] != "ok" for attempt in self.attempts)
 
 
 class Executor:

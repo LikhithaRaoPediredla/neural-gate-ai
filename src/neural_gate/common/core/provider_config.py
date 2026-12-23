@@ -17,6 +17,7 @@ class ModelSpec(BaseModel):
     typical_latency_ms: int
     min_max_tokens: int = 0
     forced_tool_choice: bool = True
+    thought_signatures: bool = False
     params: dict[str, Any] = Field(default_factory=dict)
 
 

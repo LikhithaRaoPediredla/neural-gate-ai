@@ -398,3 +398,45 @@ async def test_exhausted_budget_is_refused_even_when_cached(make_client, cache, 
     budget.error = GatewayError(429, "used up", code="budget_exceeded")
     client, _ = make_client()
     assert (await client.post("/v1/chat/completions", json=BODY)).status_code == 429
+
+
+JSON_BODY = {**BODY, "response_format": {"type": "json_object"}}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_invalid_json_is_repaired_once(make_client, traces, budget, stream):
+    client, providers = make_client(alpha=ScriptedProvider("alpha", "oops", '```json\n{"a": 1}\n```'))
+    body = {**JSON_BODY, "stream": stream, "stream_options": {"include_usage": True}}
+    response = await client.post("/v1/chat/completions", json=body)
+    if stream:
+        events = sse(response.text)
+        text = "".join(e["choices"][0]["delta"].get("content", "") for e in events[:-2])
+        usage = events[-2]["usage"]
+    else:
+        text = response.json()["choices"][0]["message"]["content"]
+        usage = response.json()["usage"]
+    assert text == '{"a": 1}'
+    assert usage["total_tokens"] == 30
+    assert "not valid JSON" in providers["alpha"].requests[1].messages[-1].content
+    assert traces[0].json_repaired
+    assert not traces[0].fallback
+    [(_, charged, cost)] = budget.settled
+    assert (charged.prompt_tokens, charged.completion_tokens, cost) == (20, 10, 14)
+
+
+async def test_invalid_json_is_never_returned(make_client, traces, budget, cache):
+    client, providers = make_client(alpha=ScriptedProvider("alpha", "oops"))
+    response = await client.post("/v1/chat/completions", json=JSON_BODY)
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "invalid_json_output"
+    assert providers["alpha"].calls == 2
+    assert budget.settled[0][1].prompt_tokens == 20
+    assert traces[0].status == "error"
+    assert cache.answers == {}
+
+
+async def test_valid_json_needs_no_repair(make_client, traces):
+    client, providers = make_client(alpha=ScriptedProvider("alpha", '{"a": 1}'))
+    assert (await client.post("/v1/chat/completions", json=JSON_BODY)).status_code == 200
+    assert providers["alpha"].calls == 1
+    assert not traces[0].json_repaired

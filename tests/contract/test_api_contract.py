@@ -146,3 +146,18 @@ def test_budget_allows_the_first_request_then_stops(stream):
 
 def test_zero_budget_refuses_everything():
     assert call(create_team(budget_inr=0)).status_code == 429
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_json_answers_are_validated_and_repaired(stream):
+    schema = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+    wanted = {"type": "json_schema", "json_schema": {"name": "place", "schema": schema}}
+    key = create_team()
+
+    def ask(text: str) -> httpx.Response:
+        messages = [{"role": "user", "content": text}]
+        return call(key, messages=messages, response_format=wanted, stream=stream)
+
+    assert ask("Name a city [break-json]").status_code == 200
+    failed = ask("Name a city [always-break-json]")
+    assert (failed.status_code, failed.json()["error"]["code"]) == (502, "invalid_json_output")

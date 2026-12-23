@@ -23,6 +23,7 @@ from neural_gate.gateway.cache.key import CacheKey, build_key
 from neural_gate.gateway.cache.semantic_cache import CachedAnswer, SemanticCache
 from neural_gate.gateway.errors import GatewayError
 from neural_gate.gateway.guardrails.input import redact_request
+from neural_gate.gateway.guardrails.output import InvalidJsonError, JsonGuard, repair_request
 from neural_gate.gateway.guardrails.topics import TopicGuard
 from neural_gate.gateway.limits.budget import BudgetGuard, Reservation
 from neural_gate.gateway.limits.rate_limit import RateLimiter
@@ -81,6 +82,7 @@ class ChatPipeline:
         reservation: Reservation | None = None
         try:
             limit = await self._rate_limiter.check(team)
+            json_guard = JsonGuard.for_request(request)
             request, trace.pii_redacted = redact_request(request)
             await self._topics.check(request, team, chaos)
             strategy, candidates = self._router.plan(request.model, team, request.stream)
@@ -98,9 +100,18 @@ class ChatPipeline:
                 trace.cache_hit = True
                 execution.provider, execution.model = cached.provider, cached.model
 
+            if cached:
+                result = CompletionResult({"role": "assistant", "content": cached.text}, "stop", Usage())
+            elif json_guard or not request.stream:
+                result = await self._executor.complete(request, candidates, execution, **call)
+                if json_guard:
+                    result = await self._ensure_json(
+                        json_guard, result, request, candidates, execution, trace, call
+                    )
+
             if request.stream:
-                if cached:
-                    events = _replay(cached)
+                if cached or json_guard:
+                    events = _replay(result)
                 else:
                     events = await self._executor.open_stream(request, candidates, execution, **call)
                 self._describe(trace, execution, started)
@@ -116,10 +127,6 @@ class ChatPipeline:
                     },
                 )
 
-            if cached:
-                result = CompletionResult({"role": "assistant", "content": cached.text}, "stop", Usage())
-            else:
-                result = await self._executor.complete(request, candidates, execution, **call)
         except BaseException as exc:
             self._describe(trace, execution, started)
             await self._finish(trace, reservation, None, started, exc)
@@ -128,15 +135,58 @@ class ChatPipeline:
         self._describe(trace, execution, started)
         await self._finish(trace, reservation, result.usage, started)
         self._remember(key, trace, result.message.get("content"), result.finish_reason)
+        usage = Usage(trace.prompt_tokens, trace.completion_tokens)
         body = {
             "id": _completion_id(),
             "object": "chat.completion",
             "created": int(time.time()),
             "model": trace.model,
             "choices": [{"index": 0, "message": result.message, "finish_reason": result.finish_reason}],
-            "usage": result.usage.as_openai(),
+            "usage": usage.as_openai(),
         }
         return JSONResponse(body, headers={**limit_headers, **_headers(trace)})
+
+    async def _ensure_json(
+        self,
+        guard: JsonGuard,
+        result: CompletionResult,
+        request: ChatCompletionRequest,
+        candidates: list[Candidate],
+        execution: Execution,
+        trace: RequestTrace,
+        call: dict[str, Any],
+    ) -> CompletionResult:
+        """Validate the answer, asking the model to repair it once.
+
+        Tool calls are not JSON answers, and a cut-off answer is reported by its finish reason.
+        """
+        if result.finish_reason != "stop":
+            return result
+        try:
+            return _with_text(result, guard.check(result.message.get("content")))
+        except InvalidJsonError as exc:
+            problem = str(exc)
+        _charge(trace, execution.model, result.usage)
+        trace.json_repaired = True
+        logger.bind(model=execution.model).warning(
+            "Answer does not match the JSON format, asking for a repair"
+        )
+
+        # The model that answered goes first; the others remain as fallbacks.
+        ordered = sorted(candidates, key=lambda c: c.model.id != execution.model)
+        retry = repair_request(request, result.message.get("content"), problem)
+        repaired = await self._executor.complete(retry, ordered, execution, **call)
+        try:
+            return _with_text(repaired, guard.check(repaired.message.get("content")))
+        except InvalidJsonError as exc:
+            _charge(trace, execution.model, repaired.usage)
+            raise GatewayError(
+                502,
+                f"The model did not return JSON in the requested format, even after one repair:\n{exc}",
+                error_type="server_error",
+                code="invalid_json_output",
+                headers={"x-should-retry": "false"},
+            ) from exc
 
     async def _reserve(
         self, request: ChatCompletionRequest, team: TeamContext, candidates: list[Candidate]
@@ -172,11 +222,11 @@ class ChatPipeline:
                 chunk = chunks.event(event)
                 if chunk:
                     yield chunk
-            if usage and request.include_usage:
-                yield chunks.usage(usage)
             # Charge before the final event, so the client's next request sees the new total.
             finished = True
             await self._finish(trace, reservation, usage or _estimate(trace, request, output_chars), started)
+            if usage and request.include_usage:
+                yield chunks.usage(Usage(trace.prompt_tokens, trace.completion_tokens))
             self._remember(key, trace, "".join(answer), finish_reason)
             yield DONE
         except ProviderError as exc:
@@ -244,15 +294,15 @@ class ChatPipeline:
     ) -> None:
         """Charge the team and hand the trace to the exporter. Runs once per request."""
         if usage is not None and trace.model:
-            trace.prompt_tokens = usage.prompt_tokens
-            trace.completion_tokens = usage.completion_tokens
-            trace.cost_micro_inr = _cost(trace.model, usage)
+            _charge(trace, trace.model, usage)
         trace.latency_ms = _elapsed_ms(started)
         if error is not None:
             _describe_error(trace, error)
         self._exporter.submit(trace)
         logger.bind(trace=trace.as_dict()).info("Chat request finished")
         if reservation is not None:
+            if trace.json_repaired:  # both attempts used tokens
+                usage = Usage(trace.prompt_tokens, trace.completion_tokens)
             await self._budget.settle(reservation, usage, trace.cost_micro_inr)
 
 
@@ -277,12 +327,27 @@ def _headers(trace: RequestTrace) -> dict[str, str]:
     }
 
 
-async def _replay(cached: CachedAnswer) -> AsyncIterator[StreamEvent]:
-    """Stream a cached answer. Usage comes first, so it is never estimated and charged."""
-    yield StreamEvent(usage=Usage())
-    for start in range(0, len(cached.text), REPLAY_CHUNK_CHARS):
-        yield StreamEvent(delta={"content": cached.text[start : start + REPLAY_CHUNK_CHARS]})
-    yield StreamEvent(finish_reason="stop")
+async def _replay(result: CompletionResult) -> AsyncIterator[StreamEvent]:
+    """Stream a finished answer. Usage comes first, so it is never estimated."""
+    yield StreamEvent(usage=result.usage)
+    text = result.message.get("content") or ""
+    for start in range(0, len(text), REPLAY_CHUNK_CHARS):
+        yield StreamEvent(delta={"content": text[start : start + REPLAY_CHUNK_CHARS]})
+    calls = result.message.get("tool_calls")
+    if calls:
+        yield StreamEvent(delta={"tool_calls": [{"index": i, **call} for i, call in enumerate(calls)]})
+    yield StreamEvent(finish_reason=result.finish_reason)
+
+
+def _with_text(result: CompletionResult, text: str) -> CompletionResult:
+    return CompletionResult({**result.message, "content": text}, result.finish_reason, result.usage)
+
+
+def _charge(trace: RequestTrace, model: str, usage: Usage) -> None:
+    """Add one provider call to the trace; a repaired answer takes two."""
+    trace.prompt_tokens += usage.prompt_tokens
+    trace.completion_tokens += usage.completion_tokens
+    trace.cost_micro_inr += _cost(model, usage)
 
 
 def _completion_id() -> str:

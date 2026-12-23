@@ -11,9 +11,11 @@ COPY pyproject.toml poetry.lock ./
 RUN poetry install --only main --no-root --no-ansi
 
 # The embedding model is part of the image, so a running service never downloads anything.
-FROM builder AS model
+# This stage does not use the lock file, so dependency changes do not download it again.
+FROM python:${PYTHON_VERSION} AS model
+RUN pip install --no-cache-dir "fastembed==0.10.0"
 ENV FASTEMBED_CACHE_PATH=/models
-RUN .venv/bin/python -c "from fastembed import TextEmbedding; TextEmbedding('sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2')"
+RUN python -c "from fastembed import TextEmbedding; TextEmbedding('sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2')"
 
 FROM builder AS test
 RUN poetry install --no-root --no-ansi

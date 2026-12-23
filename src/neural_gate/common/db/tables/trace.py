@@ -41,4 +41,5 @@ class Trace(SQLModel, table=True):
     cache_hit: bool = Field(sa_column=Column(Boolean, nullable=False))
     fallback: bool = Field(sa_column=Column(Boolean, nullable=False))
     pii_redacted: int = Field(sa_column=Column(Integer, nullable=False))
+    json_repaired: bool = Field(sa_column=Column(Boolean, nullable=False, server_default="false"))
     attempts: list[dict[str, Any]] = Field(sa_column=Column(JSONB, nullable=False))

@@ -282,3 +282,18 @@ async def test_anthropic_errors_keep_their_status(anthropic_provider, make_reque
     with pytest.raises(ProviderError, match="nope") as error:
         await collect(provider.stream(make_request(), MODEL))
     assert (error.value.status, error.value.retry_after) == (status, 3.0)
+
+
+def test_thought_signatures_go_only_to_models_that_need_them(make_request):
+    call = {"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+    signed = {**call, "extra_content": {"google": {"thought_signature": "abc"}}}
+
+    def sent(tool_call: dict, needs_signatures: bool) -> dict:
+        model = MODEL.model_copy(update={"thought_signatures": needs_signatures})
+        messages = [{"role": "assistant", "tool_calls": [tool_call]}]
+        payload = build_payload(make_request(messages=messages), model, stream=False)
+        return payload["messages"][0]["tool_calls"][0]
+
+    assert sent(signed, True) == signed
+    assert sent(signed, False) == call
+    assert "skip" in sent(call, True)["extra_content"]["google"]["thought_signature"]

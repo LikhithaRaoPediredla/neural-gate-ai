@@ -28,6 +28,10 @@ _FORWARDED_FIELDS = (
 )
 MAX_ERROR_CHARS = 300
 
+# Google's documented stand-in for tool calls that were made by another model, or whose
+# signature the client did not keep.
+_NO_SIGNATURE = {"google": {"thought_signature": "skip_thought_signature_validator"}}
+
 
 class OpenAICompatibleProvider(LLMProvider):
     def __init__(
@@ -138,7 +142,7 @@ def build_payload(request: ChatCompletionRequest, model: ModelSpec, *, stream: b
     """Forward known fields only: providers reject fields they do not support."""
     payload: dict[str, Any] = {
         "model": model.id,
-        "messages": [_message(m) for m in request.messages],
+        "messages": [_message(m, model) for m in request.messages],
         **model.params,
     }
     for name in _FORWARDED_FIELDS:
@@ -153,18 +157,24 @@ def build_payload(request: ChatCompletionRequest, model: ModelSpec, *, stream: b
     return payload
 
 
-def _message(message: ChatMessage) -> dict[str, Any]:
+def _message(message: ChatMessage, model: ModelSpec) -> dict[str, Any]:
     role = "system" if message.role == "developer" else message.role
     result: dict[str, Any] = {"role": role, "content": message.content}
     if message.tool_calls:
-        result["tool_calls"] = [_clean_tool_call(call) for call in message.tool_calls]
+        calls = [_clean_tool_call(call) for call in message.tool_calls]
+        for call in calls:
+            signature = call.pop("extra_content", None)
+            if model.thought_signatures:
+                call["extra_content"] = signature or _NO_SIGNATURE
+        result["tool_calls"] = calls
     if message.tool_call_id:
         result["tool_call_id"] = message.tool_call_id
     return result
 
 
 def _clean_tool_call(call: dict[str, Any]) -> dict[str, Any]:
-    return {key: call[key] for key in ("id", "type", "function") if call.get(key) is not None}
+    fields = ("id", "type", "function", "extra_content")
+    return {key: call[key] for key in fields if call.get(key) is not None}
 
 
 def _usage(raw: dict[str, Any] | None) -> Usage | None:

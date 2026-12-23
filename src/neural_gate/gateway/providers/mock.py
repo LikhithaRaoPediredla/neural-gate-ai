@@ -20,7 +20,11 @@ _SAMPLE_VALUES: dict[str, Any] = {
 
 
 class MockProvider(LLMProvider):
-    """Echoes the last user message, or calls the first tool until it sees a tool result."""
+    """Echoes the last user message, or calls the first tool until it sees a tool result.
+
+    When JSON is requested it returns a sample that fits the schema. A prompt containing
+    ``[break-json]`` gets an invalid first answer, and ``[always-break-json]`` only invalid ones.
+    """
 
     def __init__(self, name: str, *, first_token_ms: int = 0, token_interval_ms: int = 0) -> None:
         super().__init__(name)
@@ -56,7 +60,21 @@ class MockProvider(LLMProvider):
 
 
 def _reply(request: ChatCompletionRequest, model: ModelSpec) -> str:
+    wanted = request.response_format or {}
+    if wanted.get("type") in ("json_object", "json_schema"):
+        prompts = [_text(m.content) for m in request.messages]
+        if "[always-break-json]" in " ".join(prompts) or "[break-json]" in prompts[-1]:
+            return "Sorry, here is no JSON."
+        return json.dumps(_sample((wanted.get("json_schema") or {}).get("schema") or {}))
     return f"[{model.id}] {_text(request.messages[-1].content)}"
+
+
+def _sample(schema: dict[str, Any]) -> Any:
+    if schema.get("enum"):
+        return schema["enum"][0]
+    if "properties" in schema:
+        return {name: _sample(part) for name, part in schema["properties"].items()}
+    return _SAMPLE_VALUES.get(schema.get("type", "object"), "sample")
 
 
 def _text(content: Any) -> str:

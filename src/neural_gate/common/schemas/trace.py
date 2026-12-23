@@ -34,6 +34,7 @@ class RequestTrace:
     cache_hit: bool = False
     fallback: bool = False
     pii_redacted: int = 0
+    json_repaired: bool = False
     attempts: list[dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:

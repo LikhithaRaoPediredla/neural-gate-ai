@@ -25,9 +25,11 @@ providers:
     base_url: https://generativelanguage.googleapis.com/v1beta/openai
     api_key_setting: gemini_api_key
     models:
-      - id: gemini-2.5-flash-lite
+      # Tool calls carry a signature that must be sent back on the next turn.
+      - id: gemini-3.5-flash-lite
         quality: 60
         typical_latency_ms: 700
+        thought_signatures: true
         params: { reasoning_effort: none }
 
   - name: groq

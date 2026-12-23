@@ -125,10 +125,12 @@ services:
   tests:
     profiles: [test]
     build: { context: ., target: test }
-    environment:
-      <<: *env
+    environment:  # not the services' settings, which would change what the unit tests see
       BASE_URL: http://caddy
       REDIS_URL: redis://redis:6379/1
+      DB_SERVER: postgres
+      DB_PASSWORD: ${DB_PASSWORD:-neural_gate_dev}
+      ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-}
     command: ["pytest", "-q", "-m", "stack"]
     depends_on:
       caddy: { condition: service_started }

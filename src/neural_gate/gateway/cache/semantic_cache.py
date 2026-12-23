@@ -15,13 +15,13 @@ from neural_gate.common.db.session import get_session_factory
 from neural_gate.common.db.tables import CacheEntry
 from neural_gate.gateway.cache.key import CacheKey
 from neural_gate.gateway.cache.wording import Match, compare, is_comparable
-from neural_gate.gateway.embedder import Embedder
+from neural_gate.gateway.embedder import THREADS, Embedder
 from neural_gate.gateway.judge import Judge
 
 CANDIDATES = 3
-MAX_LOOKUPS = 4
+MAX_LOOKUPS = THREADS  # more would only queue for the embedding threads
 MAX_SAVES = 4
-MAX_WAIT_SECONDS = 0.02
+MAX_WAIT_SECONDS = 0.01
 
 
 @dataclass(frozen=True, slots=True)

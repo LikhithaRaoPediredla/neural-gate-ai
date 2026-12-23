@@ -30,7 +30,8 @@ class RequestTrace:
     cost_micro_inr: int = 0
     latency_ms: float = 0.0
     first_token_ms: float = 0.0
-    overhead_ms: float = 0.0
+    overhead_ms: float = 0.0  # the gateway's own time, without waiting for any model
+    judge_ms: float = 0.0  # waiting for the small model that settles unclear topics and cache matches
     cache_hit: bool = False
     fallback: bool = False
     pii_redacted: int = 0

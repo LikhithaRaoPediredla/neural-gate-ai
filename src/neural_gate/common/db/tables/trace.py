@@ -38,6 +38,7 @@ class Trace(SQLModel, table=True):
     latency_ms: float = Field(sa_column=Column(Float, nullable=False))
     first_token_ms: float = Field(sa_column=Column(Float, nullable=False))
     overhead_ms: float = Field(sa_column=Column(Float, nullable=False))
+    judge_ms: float = Field(default=0.0, sa_column=Column(Float, nullable=False, server_default="0"))
     cache_hit: bool = Field(sa_column=Column(Boolean, nullable=False))
     fallback: bool = Field(sa_column=Column(Boolean, nullable=False))
     pii_redacted: int = Field(sa_column=Column(Integer, nullable=False))

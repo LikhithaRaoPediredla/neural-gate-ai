@@ -111,3 +111,21 @@ claude mcp add --transport http tomato <URL>/mcp --header "Authorization: Bearer
 - **With the admin token:** `compare_teams` ("which team spent the most yesterday?") and `recent_requests`.
 
 The server has no credentials of its own; it forwards the caller's. `GET /v1/usage` returns a team's usage over plain HTTP.
+
+## Load test
+
+50 concurrent streams, gateway limited to 2 CPUs (2 workers), mock provider at the pace of a real model (first token after 400 ms). Overhead is the gateway's own time before the first token, without waiting for a model.
+
+| Scenario | Overhead p50 | p95 | p99 | Failed |
+|---|---|---|---|---|
+| Cache off | 0.2 ms | 0.6 ms | 0.9 ms | 0 |
+| Cache on | 17.2 ms | 23.0 ms | 63.1 ms | 0 |
+| **Cache and blocked topics on** | 17.9 ms | **25.9 ms** | 34.8 ms | 0 |
+| Cache on, all 50 requests in the same instant | 11.2 ms | 58.0 ms | 78.5 ms | 0 |
+| Cache and blocked topics on, all 50 in the same instant | 170.7 ms | 326.3 ms | 346.6 ms | 0 |
+
+Steady traffic meets the 50 ms target. A burst of 50 simultaneous requests does not: each new text needs about 15 ms of CPU for its embedding. The cache is skipped when it would have to queue, but the topic check never is, so a team with blocked topics waits. More CPUs or gateway replicas shorten this.
+
+About 2% of these questions needed a small model to decide whether they touch a blocked topic. That wait is reported separately, in `X-Tomato-Judge-Ms`.
+
+Measured on a laptop with Docker, with the database and Redis outside the 2-CPU limit. `scripts/load_test.py` says how to repeat it.

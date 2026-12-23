@@ -25,6 +25,7 @@ from neural_gate.gateway.errors import GatewayError
 from neural_gate.gateway.guardrails.input import redact_request
 from neural_gate.gateway.guardrails.output import InvalidJsonError, JsonGuard, repair_request
 from neural_gate.gateway.guardrails.topics import TopicGuard
+from neural_gate.gateway.judge import judge_wait_ms
 from neural_gate.gateway.limits.budget import BudgetGuard, Reservation
 from neural_gate.gateway.limits.rate_limit import RateLimiter
 from neural_gate.gateway.prompts import PromptStore
@@ -73,6 +74,7 @@ class ChatPipeline:
         use_cache: bool = True,
     ) -> Response:
         started = time.perf_counter()
+        judge_wait_ms.set(0.0)
         trace = RequestTrace(
             request_id=request_id,
             team_id=team.team_id,
@@ -289,7 +291,9 @@ class ChatPipeline:
         trace.model = execution.model
         trace.attempts = execution.attempts
         trace.fallback = execution.fallback
-        trace.overhead_ms = round(max(0.0, _elapsed_ms(started) - execution.provider_ms), 2)
+        trace.judge_ms = round(judge_wait_ms.get(), 2)
+        waited = execution.provider_ms + trace.judge_ms
+        trace.overhead_ms = round(max(0.0, _elapsed_ms(started) - waited), 2)
 
     async def _finish(
         self,
@@ -333,6 +337,7 @@ def _headers(trace: RequestTrace) -> dict[str, str]:
         "X-Tomato-Fallback": str(trace.fallback).lower(),
         "X-Tomato-Cache": "hit" if trace.cache_hit else "miss",
         "X-Tomato-Overhead-Ms": f"{trace.overhead_ms:.2f}",
+        "X-Tomato-Judge-Ms": f"{trace.judge_ms:.2f}",
     }
 
 

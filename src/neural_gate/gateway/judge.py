@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import time
 from collections import OrderedDict
+from contextvars import ContextVar
 
 from neural_gate.common.core.logger import logger
 from neural_gate.common.schemas.openai import ChatCompletionRequest, ChatMessage
@@ -13,6 +15,9 @@ from neural_gate.gateway.routing.policy import Router
 MAX_REMEMBERED = 5_000
 MAX_ANSWER_TOKENS = 200
 MODELS_TO_TRY = 2
+
+# How long the current request has waited for verdicts, in milliseconds. The pipeline resets it.
+judge_wait_ms: ContextVar[float] = ContextVar("judge_wait_ms", default=0.0)
 
 _TOPIC_RULES = (
     "You enforce a list of blocked topics for a chat service. The input is JSON holding the topics and "
@@ -65,6 +70,7 @@ class Judge:
         )
         execution = Execution()
         candidates = self._router.cheapest()[:MODELS_TO_TRY]
+        started = time.perf_counter()
         try:
             async with asyncio.timeout(self._timeout):
                 result = await self._executor.complete(
@@ -73,6 +79,8 @@ class Judge:
         except (GatewayError, TimeoutError) as exc:
             logger.bind(team_id=team_id).warning(f"No verdict from the small model: {exc!r}")
             return None
+        finally:
+            judge_wait_ms.set(judge_wait_ms.get() + (time.perf_counter() - started) * 1000)
         verdict = {"yes": True, "no": False}.get(
             str(result.message.get("content") or "").strip(" .!\n\"'").lower()
         )

@@ -6,7 +6,7 @@ import pytest
 from neural_gate.common.schemas.openai import CompletionResult, Usage
 from neural_gate.gateway.errors import GatewayError
 from neural_gate.gateway.guardrails.topics import TopicGuard, split_text
-from neural_gate.gateway.judge import Judge
+from neural_gate.gateway.judge import Judge, judge_wait_ms
 
 
 class FakeEmbedder:
@@ -131,3 +131,13 @@ async def test_judge_gives_up_in_time_and_remembers_verdicts():
         assert await judge.same_question("a", "b", team_id=1)
     assert len(executor.calls) == 1
     assert executor.calls[0][1] == ["a", "b"]
+
+
+async def test_waiting_for_a_verdict_is_measured():
+    judge_wait_ms.set(0.0)
+    judge = Judge(FakeRouter(), FakeExecutor("yes", delay=0.03), 1)
+    await judge.same_question("a", "b", team_id=1)
+    waited = judge_wait_ms.get()
+    assert waited >= 25
+    await judge.same_question("a", "b", team_id=1)  # remembered
+    assert judge_wait_ms.get() == waited

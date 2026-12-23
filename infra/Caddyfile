@@ -11,6 +11,14 @@
 		reverse_proxy control-plane:8080
 	}
 
+	handle /agent/* {
+		reverse_proxy refund-agent:8080
+	}
+
+	handle /mcp {
+		reverse_proxy mcp-server:8080
+	}
+
 	handle {
 		respond "NeuralGate AI" 200
 	}

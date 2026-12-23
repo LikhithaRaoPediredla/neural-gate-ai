@@ -9,7 +9,8 @@ const STRATEGIES = ["cheapest", "fastest", "best_quality"];
 const REFRESH_MS = 10_000;
 const TOP_TEAMS = 10;
 
-const state = { tab: "overview", hours: "24", teamId: "", sessionId: "", evalRun: null };
+const state = { tab: "overview", hours: "24", teamId: "", sessionId: "", evalRun: null, customer: "Asha" };
+let conversation = { id: null, turns: [] };
 let teams = [];
 let timer;
 let renderId = 0;
@@ -20,6 +21,7 @@ const TABS = {
   teams: ["Teams", teamsPage],
   prompts: ["Prompts", prompts],
   evaluations: ["Evaluations", evaluations],
+  agent: ["Refund agent", refundAgent],
 };
 
 function notify(message) {
@@ -350,6 +352,61 @@ async function runCard(path, run) {
       { name: "Result", get: (r) => (r.passed ? status("ok", "Pass") : status("error", "Fail")) },
       { name: "Answer", get: (r) => h("pre", {}, r.error || r.output) },
     ], detail.results)));
+}
+
+// Refund agent
+
+async function refundAgent() {
+  const [orders, refunds] = await Promise.all([api("/agent/orders"), api("/agent/refunds")]);
+  const customers = [...new Set(orders.map((order) => order.customer))];
+  const paid = (order) => order.items.reduce((sum, item) => sum + item.paid_paise, 0) / 100;
+  const startOver = () => { conversation = { id: null, turns: [] }; render(); };
+
+  const customer = h("select", { onchange: (event) => { state.customer = event.target.value; startOver(); } },
+    customers.map((name) => h("option", { selected: name === state.customer }, name)));
+  const turns = conversation.turns.map((turn) => h("div", { class: "turn" },
+    h("strong", {}, turn.from), h("p", {}, turn.text),
+    turn.steps?.length ? h("details", {}, h("summary", { class: "muted" }, `${turn.steps.length} tool calls`),
+      turn.steps.map((step) => h("pre", {}, `${step.tool}(${step.arguments})\n→ ${JSON.stringify(step.result)}`))) : null));
+
+  const message = h("input", { name: "message", required: true, maxlength: 2000, autocomplete: "off", placeholder: "The naan in my last order was missing" });
+  const button = h("button", { class: "primary" }, "Send");
+  const form = h("form", { class: "row chat", onsubmit: async (event) => {
+    event.preventDefault();
+    button.disabled = true;
+    const text = message.value;
+    try {
+      const answer = await api("/agent/chat", { method: "POST", body: { customer: state.customer, message: text, session_id: conversation.id } });
+      conversation.id = answer.session_id;
+      conversation.turns.push({ from: state.customer, text }, { from: "Agent", text: answer.reply, steps: answer.steps });
+      await render();
+      document.querySelector(".chat input")?.focus();
+    } catch (error) {
+      button.disabled = false;
+      handle(error);
+    }
+  } }, h("label", {}, "Message", message), button);
+
+  const decide = (refund, approve) => action(() => api(`/agent/refunds/${refund.id}/decision`, { method: "POST", body: { approve } }));
+  return [
+    filters(h("label", {}, "Signed-in customer", customer), h("button", { onclick: startOver }, "New conversation"),
+      conversation.id && h("button", { onclick: () => open({ tab: "traces", sessionId: conversation.id, teamId: "" }) }, "See its traces"),
+      h("button", { class: "quiet", onclick: action(() => { conversation = { id: null, turns: [] }; return api("/agent/reset", { method: "POST" }); }, "Orders restored") }, "Restore demo orders")),
+    card("Conversation", "The model chooses the tools. The refund rules are enforced in code.", h("div", { class: "stack" }, turns, form)),
+    card("Refunds", "Above ₹500 a person decides", table([
+      { name: "Order", get: (r) => r.order_id }, { name: "Items", get: (r) => r.items.join(", ") },
+      { name: "Reason", get: (r) => r.reason.replaceAll("_", " ") },
+      { name: "Amount", num: true, get: (r) => rupees(r.amount_paise / 100) },
+      { name: "Status", get: (r) => (r.status === "waiting_for_approval"
+        ? h("div", { class: "row" }, h("button", { onclick: decide(r, true) }, "Approve"), h("button", { onclick: decide(r, false) }, "Reject"))
+        : r.status) },
+    ], refunds)),
+    card("Orders", null, table([
+      { name: "Order", get: (o) => o.id }, { name: "Customer", get: (o) => o.customer }, { name: "Restaurant", get: (o) => o.restaurant },
+      { name: "Items", get: (o) => o.items.map((item) => `${item.quantity} × ${item.name}`).join(", ") },
+      { name: "Status", get: (o) => o.status.replaceAll("_", " ") }, { name: "Paid", num: true, get: (o) => rupees(paid(o)) },
+    ], orders)),
+  ];
 }
 
 // Sign-in

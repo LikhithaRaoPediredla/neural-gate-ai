@@ -6,6 +6,7 @@
 !config
 !infra
 !migrations
+!scripts
 !src
 !tests
 **/__pycache__

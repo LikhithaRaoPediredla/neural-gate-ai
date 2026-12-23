@@ -1,14 +1,14 @@
 from httpx import ASGITransport, AsyncClient
 
+from neural_gate.common.core import admin_auth
 from neural_gate.common.core.config import Settings
 from neural_gate.control_plane import main
-from neural_gate.control_plane.api import dependencies
 
 
 def client(monkeypatch, **values) -> AsyncClient:
     settings = Settings(_env_file=None, **values)
     monkeypatch.setattr(main, "get_settings", lambda: settings)
-    monkeypatch.setattr(dependencies, "get_settings", lambda: settings)
+    monkeypatch.setattr(admin_auth, "get_settings", lambda: settings)
     return AsyncClient(transport=ASGITransport(app=main.create_app()), base_url="http://test")
 
 

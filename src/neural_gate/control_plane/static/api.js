@@ -18,7 +18,8 @@ export class ApiError extends Error {
 export async function api(path, { method = "GET", body, query } = {}) {
   const filled = Object.entries(query ?? {}).filter(([, value]) => value != null && value !== "");
   const suffix = filled.length ? `?${new URLSearchParams(filled)}` : "";
-  const response = await fetch(`/api${path}${suffix}`, {
+  const root = path.startsWith("/agent/") ? "" : "/api";
+  const response = await fetch(`${root}${path}${suffix}`, {
     method,
     headers: { Authorization: `Bearer ${token.get()}`, ...(body && { "Content-Type": "application/json" }) },
     body: body && JSON.stringify(body),

@@ -55,13 +55,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         min_similarity=settings.cache_min_similarity,
         lookup_timeout_seconds=settings.cache_lookup_timeout_seconds,
     )
+    app.state.budget = BudgetGuard(redis)
     prompts = PromptStore()
     prompts.start(redis)
     app.state.pipeline = ChatPipeline(
         app.state.router,
         executor,
         RateLimiter(redis),
-        BudgetGuard(redis),
+        app.state.budget,
         exporter,
         prompts,
         TopicGuard(embedder, judge),

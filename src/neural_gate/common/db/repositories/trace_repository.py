@@ -31,8 +31,10 @@ _METRICS = (
 )
 
 
-def _in_period(statement: Any, since: datetime, team_id: int | None) -> Any:
+def _in_period(statement: Any, since: datetime, team_id: int | None, until: datetime | None = None) -> Any:
     statement = statement.where(col(Trace.created_at) >= since)
+    if until is not None:
+        statement = statement.where(col(Trace.created_at) < until)
     return statement if team_id is None else statement.where(col(Trace.team_id) == team_id)
 
 
@@ -48,10 +50,12 @@ class TraceRepository:
         statement = _in_period(select(*_METRICS), since, team_id)
         return dict((await self.session.execute(statement)).mappings().one())
 
-    async def by_team(self, since: datetime, team_id: int | None = None) -> list[dict[str, Any]]:
+    async def by_team(
+        self, since: datetime, team_id: int | None = None, until: datetime | None = None
+    ) -> list[dict[str, Any]]:
         columns = (col(Trace.team_id), func.max(col(Trace.team_name)).label("team_name"))
         statement = (
-            _in_period(select(*columns, *_METRICS), since, team_id)
+            _in_period(select(*columns, *_METRICS), since, team_id, until)
             .group_by(col(Trace.team_id))
             .order_by(func.sum(col(Trace.cost_micro_inr)).desc())
         )

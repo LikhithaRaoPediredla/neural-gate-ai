@@ -11,6 +11,7 @@ from neural_gate.common.core.provider_config import load_enabled_providers
 from neural_gate.common.db.repositories.trace_repository import TraceRepository
 from neural_gate.common.db.session import get_session
 from neural_gate.common.db.tables import Trace
+from neural_gate.common.periods import Period, bounds
 from neural_gate.common.pricing import MICRO_PER_INR
 from neural_gate.control_plane.api.dependencies import require_admin
 
@@ -46,6 +47,16 @@ async def get_stats(
         "totals": _present(await repository.totals(since, team_id)),
         "teams": [_present(row) for row in await repository.by_team(since, team_id)],
     }
+
+
+@router.get("/stats/teams")
+async def get_team_report(
+    period: Period = Period.TODAY, session: AsyncSession = Depends(get_session)
+) -> dict[str, Any]:
+    """Every team with traffic in a calendar period (Indian time), highest spend first."""
+    since, until = bounds(period, datetime.now(UTC))
+    rows = await TraceRepository(session).by_team(since, until=until)
+    return {"period": period, "since": since, "until": until, "teams": [_present(row) for row in rows]}
 
 
 @router.get("/stats/timeseries")

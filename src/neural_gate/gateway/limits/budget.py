@@ -10,18 +10,18 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from neural_gate.common.core.logger import logger
+from neural_gate.common.periods import IST
 from neural_gate.common.pricing import MICRO_PER_INR
 from neural_gate.common.schemas.openai import Usage
 from neural_gate.common.schemas.policy import TeamContext
 from neural_gate.gateway.errors import GatewayError
 
-IST = timezone(timedelta(hours=5, minutes=30))
 RESERVATION_SECONDS = 180
 USAGE_TTL_SECONDS = 62 * 24 * 3600
 NO_BUDGET = -1
@@ -100,6 +100,24 @@ class BudgetGuard:
         if verdict != "ok":
             raise _budget_error(team, verdict, now)
         return Reservation(team.team_id, reservation.period, member)
+
+    async def usage(self, team: TeamContext) -> dict[str, object]:
+        """What the team has used this month, from the totals that enforcement uses."""
+        reservation = Reservation(team.team_id, period_of(self._clock()))
+        try:
+            totals = await self._redis.hgetall(reservation.keys[0])
+        except (RedisError, OSError, TimeoutError) as exc:
+            raise GatewayError(
+                503, "Usage is temporarily unavailable", error_type="server_error", code="usage_unavailable"
+            ) from exc
+        budget = team.budget_micro_inr
+        return {
+            "month": reservation.period,
+            "spent_inr": int(totals.get("cost", 0)) / MICRO_PER_INR,
+            "tokens": int(totals.get("tokens", 0)),
+            "budget_inr": None if budget is None else budget / MICRO_PER_INR,
+            "token_budget": team.token_budget,
+        }
 
     async def settle(self, reservation: Reservation, usage: Usage | None, cost: int) -> None:
         """Release the reservation and charge actual usage, if there was any."""

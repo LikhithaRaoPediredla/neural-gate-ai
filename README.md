@@ -90,3 +90,24 @@ All of these need the admin token.
 ## Dashboard
 
 Open `/admin` and sign in with `ADMIN_API_TOKEN`. It shows latency (p50 and p95), error rate, traffic, spend by team and cache hit rate; lists traces with every provider that was tried; and manages teams, limits, keys, routes, prompts and evaluations.
+
+## Refund agent
+
+The **Refund agent** tab in `/admin` (API: `POST /agent/chat`) is a support assistant for five demonstration orders. The model chooses among three tools; code enforces the rules:
+
+- Tools see only the signed-in customer's orders. The model can choose neither the customer nor the amount.
+- Refunds are possible for 48 hours after delivery, once per order (a database constraint). Above ₹500 a person approves.
+- Every model call goes through the gateway with the agent's own team key, budget and registered prompt. **See its traces** shows one conversation.
+
+## MCP server
+
+Any MCP client can use the platform at `/mcp` (streamable HTTP):
+
+```
+claude mcp add --transport http tomato <URL>/mcp --header "Authorization: Bearer <team key or admin token>"
+```
+
+- **With a team key:** `ask_model`, `use_prompt`, `list_models`, `team_usage`, under that team's limits, budget and guardrails.
+- **With the admin token:** `compare_teams` ("which team spent the most yesterday?") and `recent_requests`.
+
+The server has no credentials of its own; it forwards the caller's. `GET /v1/usage` returns a team's usage over plain HTTP.

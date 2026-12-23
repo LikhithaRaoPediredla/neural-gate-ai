@@ -142,6 +142,7 @@ def test_budget_allows_the_first_request_then_stops(stream):
     refused = call(key, stream=stream)
     assert refused.status_code == 429
     assert refused.json()["error"]["code"] == "budget_exceeded"
+    assert "₹0.000001 is used up" in refused.json()["error"]["message"]
 
 
 def test_zero_budget_refuses_everything():

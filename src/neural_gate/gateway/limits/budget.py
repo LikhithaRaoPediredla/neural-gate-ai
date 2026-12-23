@@ -148,7 +148,8 @@ def seconds_until_next_period(timestamp: float) -> int:
 
 def _budget_error(team: TeamContext, kind: str, now: float) -> GatewayError:
     if kind == "cost":
-        limit = f"₹{(team.budget_micro_inr or 0) / MICRO_PER_INR:g}"
+        rupees = f"{(team.budget_micro_inr or 0) / MICRO_PER_INR:.6f}"
+        limit = f"₹{rupees.rstrip('0').rstrip('.')}"
     else:
         limit = f"{team.token_budget} tokens"
     return GatewayError(

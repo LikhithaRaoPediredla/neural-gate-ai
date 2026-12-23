@@ -10,9 +10,16 @@ WORKDIR /app
 COPY pyproject.toml poetry.lock ./
 RUN poetry install --only main --no-root --no-ansi
 
+# The embedding model is part of the image, so a running service never downloads anything.
+FROM builder AS model
+ENV FASTEMBED_CACHE_PATH=/models
+RUN .venv/bin/python -c "from fastembed import TextEmbedding; TextEmbedding('sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2')"
+
 FROM builder AS test
 RUN poetry install --no-root --no-ansi
-ENV PATH="/app/.venv/bin:$PATH" PYTHONPATH=/app/src PYTHONDONTWRITEBYTECODE=1
+ENV PATH="/app/.venv/bin:$PATH" PYTHONPATH=/app/src PYTHONDONTWRITEBYTECODE=1 \
+    FASTEMBED_CACHE_PATH=/models HF_HUB_OFFLINE=1
+COPY --from=model /models /models
 COPY . .
 CMD ["pytest", "-q"]
 
@@ -20,6 +27,7 @@ FROM python:${PYTHON_VERSION} AS runtime
 RUN groupadd --gid 1000 app && useradd --uid 1000 --gid app --create-home app
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
+COPY --from=model /models /models
 COPY alembic.ini ./
 COPY config ./config
 COPY migrations ./migrations
@@ -27,6 +35,8 @@ COPY src ./src
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONPATH=/app/src \
     PYTHONUNBUFFERED=1 \
+    FASTEMBED_CACHE_PATH=/models \
+    HF_HUB_OFFLINE=1 \
     PYTHONDONTWRITEBYTECODE=1
 USER app
 EXPOSE 8080

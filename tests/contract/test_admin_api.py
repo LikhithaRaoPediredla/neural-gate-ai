@@ -28,14 +28,16 @@ def chat(key: str, model: str) -> httpx.Response:
 
 def test_team_lifecycle(admin):
     name = f"team-{uuid.uuid4().hex[:8]}"
-    created = admin.post("/api/teams", json={"name": name, "budget_inr": 12.5, "blocked_topics": ["x"]})
+    created = admin.post(
+        "/api/teams", json={"name": name, "budget_inr": 12.5, "blocked_topics": ["politics"]}
+    )
     assert created.status_code == 201
     team = created.json()
     assert admin.post("/api/teams", json={"name": name}).status_code == 409
 
     listed = next(t for t in admin.get("/api/teams").json() if t["name"] == name)
     assert listed["budget_inr"] == 12.5
-    assert listed["blocked_topics"] == ["x"]
+    assert listed["blocked_topics"] == ["politics"]
 
     # Set before the first call, because the gateway caches a team for a few seconds.
     for strategy in ("fastest", "best_quality"):

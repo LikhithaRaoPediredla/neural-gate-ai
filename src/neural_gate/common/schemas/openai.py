@@ -16,6 +16,13 @@ class ChatMessage(BaseModel):
     tool_calls: list[dict[str, Any]] | None = None
     tool_call_id: str | None = None
 
+    @property
+    def text(self) -> str:
+        """All text in the message, without images."""
+        if isinstance(self.content, list):
+            return "\n".join(part["text"] for part in self.content if isinstance(part.get("text"), str))
+        return self.content or ""
+
 
 class ChatCompletionRequest(BaseModel):
     model_config = ConfigDict(extra="allow")

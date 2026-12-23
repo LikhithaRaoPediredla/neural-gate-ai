@@ -10,7 +10,9 @@ from neural_gate.common.core.config import Settings
 from neural_gate.common.schemas.trace import RequestTrace
 from neural_gate.gateway import pipeline as pipeline_module
 from neural_gate.gateway.auth import Authenticator
+from neural_gate.gateway.cache.semantic_cache import CachedAnswer
 from neural_gate.gateway.errors import GatewayError
+from neural_gate.gateway.guardrails.topics import TopicGuard
 from neural_gate.gateway.limits.budget import Reservation
 from neural_gate.gateway.limits.rate_limit import RateLimitStatus
 from neural_gate.gateway.main import create_app
@@ -80,8 +82,24 @@ def limiter():
     return FakeLimiter()
 
 
+class FakeCache:
+    def __init__(self) -> None:
+        self.answers: dict[str, CachedAnswer] = {}
+
+    async def find(self, key):
+        return self.answers.get(key.prompt)
+
+    async def save(self, key, answer) -> None:
+        self.answers[key.prompt] = answer
+
+
 @pytest.fixture
-def make_client(specs, prices, team, monkeypatch, recorder, budget, limiter):
+def cache():
+    return FakeCache()
+
+
+@pytest.fixture
+def make_client(specs, prices, team, monkeypatch, recorder, budget, limiter, cache):
     monkeypatch.setattr(pipeline_module, "cost_micro_inr", lambda *_: 7)
 
     def _make(**overrides) -> tuple[AsyncClient, dict[str, ScriptedProvider]]:
@@ -102,6 +120,8 @@ def make_client(specs, prices, team, monkeypatch, recorder, budget, limiter):
             limiter,
             budget,
             recorder,
+            TopicGuard(None, None),
+            cache,
         )
         return AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers=AUTH), providers
 
@@ -130,6 +150,7 @@ async def test_completion_shape_and_headers(make_client, traces):
 
 async def test_stream_order_and_optional_usage(make_client, traces):
     client, _ = make_client()
+    client.headers["X-Tomato-Cache"] = "off"
     plain = sse((await client.post("/v1/chat/completions", json={**BODY, "stream": True})).text)
     assert plain[0]["choices"][0]["delta"]["role"] == "assistant"
     text = [e["choices"][0]["delta"].get("content", "") for e in plain[1:-1]]
@@ -183,6 +204,7 @@ async def test_timeouts_fall_back_without_retrying(make_client, stream):
 
 async def test_open_breaker_skips_the_provider(make_client, traces):
     client, providers = make_client(alpha=ScriptedProvider("alpha", unavailable()))
+    client.headers["X-Tomato-Cache"] = "off"
     for _ in range(4):
         assert (await client.post("/v1/chat/completions", json=BODY)).status_code == 200
     assert providers["alpha"].calls == 6  # three requests of two attempts, then skipped
@@ -335,3 +357,44 @@ async def test_abandoned_stream_is_charged_and_closed(make_client, budget, trace
     assert traces[0].usage_estimated
     assert len(budget.settled) == 1
     assert providers["alpha"].closed_streams == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_cache_hit_skips_providers_and_costs_nothing(make_client, cache, budget, traces, stream):
+    cache.answers["Hello there"] = CachedAnswer("a cached answer " * 5, "beta", "beta-model")
+    client, providers = make_client()
+    response = await client.post("/v1/chat/completions", json={**BODY, "stream": stream})
+    assert response.headers["x-tomato-cache"] == "hit"
+    if stream:
+        text = "".join(e["choices"][0]["delta"].get("content", "") for e in sse(response.text)[:-1])
+    else:
+        text = response.json()["choices"][0]["message"]["content"]
+    assert text == "a cached answer " * 5
+    assert sum(p.calls for p in providers.values()) == 0
+    assert traces[0].cache_hit
+    assert not traces[0].usage_estimated
+    assert [(u.prompt_tokens, u.completion_tokens) for _, u, _ in budget.settled] == [(0, 0)]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_complete_answers_are_cached(make_client, cache, stream):
+    client, _ = make_client()
+    await client.post("/v1/chat/completions", json={**BODY, "stream": stream})
+    await client._transport.app.state.pipeline.drain()
+    expected = "hellofromalpha" if stream else "hello from alpha"
+    assert cache.answers["Hello there"] == CachedAnswer(expected, "alpha", "alpha-model")
+
+
+async def test_interrupted_streams_are_not_cached(make_client, cache):
+    broken = ScriptedProvider("alpha", fail_after_first=unavailable())
+    client, _ = make_client(alpha=broken)
+    await client.post("/v1/chat/completions", json={**BODY, "stream": True})
+    await client._transport.app.state.pipeline.drain()
+    assert cache.answers == {}
+
+
+async def test_exhausted_budget_is_refused_even_when_cached(make_client, cache, budget):
+    cache.answers["Hello there"] = CachedAnswer("x", "beta", "beta-model")
+    budget.error = GatewayError(429, "used up", code="budget_exceeded")
+    client, _ = make_client()
+    assert (await client.post("/v1/chat/completions", json=BODY)).status_code == 429

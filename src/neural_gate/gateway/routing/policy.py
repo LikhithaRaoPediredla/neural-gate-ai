@@ -67,6 +67,10 @@ class Router:
         ranked = sorted(self.candidates, key=lambda c: self._rank(c, strategy, stream))
         return strategy, pinned + [c for c in ranked if c not in pinned]
 
+    def cheapest(self) -> list[Candidate]:
+        """Every candidate, lowest price first."""
+        return sorted(self.candidates, key=lambda c: self._rank(c, Strategy.CHEAPEST, False))
+
     def _rank(self, candidate: Candidate, strategy: Strategy, stream: bool) -> float:
         if strategy is Strategy.BEST_QUALITY:
             return -candidate.model.quality

@@ -55,3 +55,20 @@ make test-stack   # contract tests against the running stack, using the OpenAI S
 - **Personal data:** phone numbers, emails, Aadhaar and PAN in message text and tool-call arguments are replaced before a provider sees them. Images are not scanned.
 - **Traces:** one per request, buffered in memory, queued in Redis Streams and stored in Postgres by `trace-worker`. Requests never wait for them; if the buffer fills, traces are dropped and the number is logged.
 - **Reading them:** `GET /api/stats?hours=24` and `GET /api/traces?team_id=&session_id=`, with `Authorization: Bearer $ADMIN_API_TOKEN`. Send `X-Tomato-Session` to group the requests of one agent run.
+
+## Semantic cache
+
+The cache reuses an answer when the same team asks the same question in the same context: same system prompt, earlier messages, model and options.
+
+- **Avoiding wrong answers:** similarity only finds candidates, because "Convert USD to INR" and "Convert INR to USD" score 0.99. An answer is reused when the wording is equivalent. If numbers, identifiers or negations differ, it never is. Other close matches are put to a small model, and anything but a clear "yes" is a miss.
+- **Never cached:** requests with tools or images, chaos requests, questions about "today" or "latest", and cut-off answers.
+- **Lifetime:** one hour (`CACHE_TTL_SECONDS`). Send `X-Tomato-Cache: off` for a fresh answer.
+- **Cost:** a hit reports zero tokens and costs nothing, but counts towards the rate limit. A team over its budget is refused even if the answer is cached.
+- **Hit rate:** `cache_hit_rate` in `GET /api/stats`; each response carries `X-Tomato-Cache: hit` or `miss`.
+- **Under heavy load,** requests skip the cache rather than queue for it.
+
+## Blocked topics
+
+A request about a blocked topic gets a 400 with `code: blocked_topic`. All user messages are checked, in any language the embedding model supports, including Hindi. Naming the topic or a very high similarity blocks at once, a very low similarity passes, and a small model decides the rest. If that model is unavailable, a similarity threshold decides, which is less accurate. System prompts, tool results and model answers are not checked.
+
+The small-model checks are logged and not charged to the team.

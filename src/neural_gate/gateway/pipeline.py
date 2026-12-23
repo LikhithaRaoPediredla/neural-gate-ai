@@ -1,6 +1,8 @@
 """The ordered steps of one chat request.
 
-Rate limit, redaction, routing plan, budget, provider call, then charging and tracing.
+Rate limit, redaction, blocked topics, routing plan, budget, cache, provider call, then
+charging and tracing. The budget comes before the cache so that a team over its budget
+always gets a clear refusal.
 """
 
 import asyncio
@@ -14,11 +16,14 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from neural_gate.common.core.logger import logger
 from neural_gate.common.pricing import cost_micro_inr
-from neural_gate.common.schemas.openai import ChatCompletionRequest, StreamEvent, Usage
+from neural_gate.common.schemas.openai import ChatCompletionRequest, CompletionResult, StreamEvent, Usage
 from neural_gate.common.schemas.policy import TeamContext
 from neural_gate.common.schemas.trace import RequestTrace
+from neural_gate.gateway.cache.key import CacheKey, build_key
+from neural_gate.gateway.cache.semantic_cache import CachedAnswer, SemanticCache
 from neural_gate.gateway.errors import GatewayError
 from neural_gate.gateway.guardrails.input import redact_request
+from neural_gate.gateway.guardrails.topics import TopicGuard
 from neural_gate.gateway.limits.budget import BudgetGuard, Reservation
 from neural_gate.gateway.limits.rate_limit import RateLimiter
 from neural_gate.gateway.providers.base import ProviderError
@@ -30,6 +35,7 @@ from neural_gate.gateway.tracing import TraceExporter
 # Rough figures for budget reservations, and for clients that disconnect before usage arrives.
 CHARS_PER_TOKEN = 4
 EXPECTED_OUTPUT_TOKENS = 512
+REPLAY_CHUNK_CHARS = 40
 
 
 class ChatPipeline:
@@ -40,12 +46,16 @@ class ChatPipeline:
         rate_limiter: RateLimiter,
         budget: BudgetGuard,
         exporter: TraceExporter,
+        topics: TopicGuard,
+        cache: SemanticCache | None,
     ) -> None:
         self._router = router
         self._executor = executor
         self._rate_limiter = rate_limiter
         self._budget = budget
         self._exporter = exporter
+        self._topics = topics
+        self._cache = cache
         self._detached: set[asyncio.Task[None]] = set()
 
     async def handle(
@@ -56,6 +66,7 @@ class ChatPipeline:
         chaos: frozenset[str],
         request_id: str,
         session_id: str = "",
+        use_cache: bool = True,
     ) -> Response:
         started = time.perf_counter()
         trace = RequestTrace(
@@ -71,18 +82,31 @@ class ChatPipeline:
         try:
             limit = await self._rate_limiter.check(team)
             request, trace.pii_redacted = redact_request(request)
+            await self._topics.check(request, team, chaos)
             strategy, candidates = self._router.plan(request.model, team, request.stream)
             trace.strategy = strategy.value
             reservation = await self._reserve(request, team, candidates)
             call = {"chaos": chaos, "team_id": team.team_id}
             limit_headers = limit.headers() if limit else {}
 
+            # A chaos request must exercise the providers, so it neither reads nor fills the cache.
+            cacheable = self._cache and use_cache and not chaos
+            key = build_key(request, team.team_id, strategy.value) if cacheable else None
+            cached = await self._cache.find(key) if self._cache and key else None
+            if cached:
+                key = None
+                trace.cache_hit = True
+                execution.provider, execution.model = cached.provider, cached.model
+
             if request.stream:
-                events = await self._executor.open_stream(request, candidates, execution, **call)
+                if cached:
+                    events = _replay(cached)
+                else:
+                    events = await self._executor.open_stream(request, candidates, execution, **call)
                 self._describe(trace, execution, started)
                 trace.first_token_ms = _elapsed_ms(started)
                 return StreamingResponse(
-                    self._stream(request, events, trace, reservation, started),
+                    self._stream(request, events, trace, reservation, started, key),
                     media_type="text/event-stream",
                     headers={
                         "Cache-Control": "no-cache",
@@ -92,7 +116,10 @@ class ChatPipeline:
                     },
                 )
 
-            result = await self._executor.complete(request, candidates, execution, **call)
+            if cached:
+                result = CompletionResult({"role": "assistant", "content": cached.text}, "stop", Usage())
+            else:
+                result = await self._executor.complete(request, candidates, execution, **call)
         except BaseException as exc:
             self._describe(trace, execution, started)
             await self._finish(trace, reservation, None, started, exc)
@@ -100,6 +127,7 @@ class ChatPipeline:
 
         self._describe(trace, execution, started)
         await self._finish(trace, reservation, result.usage, started)
+        self._remember(key, trace, result.message.get("content"), result.finish_reason)
         body = {
             "id": _completion_id(),
             "object": "chat.completion",
@@ -125,16 +153,22 @@ class ChatPipeline:
         trace: RequestTrace,
         reservation: Reservation,
         started: float,
+        key: CacheKey | None,
     ) -> AsyncIterator[str]:
         chunks = ChunkBuilder(_completion_id(), int(time.time()), trace.model)
         usage: Usage | None = None
         output_chars = 0
+        answer: list[str] = []
+        finish_reason: str | None = None
         finished = False
         try:
             yield chunks.role()
             async for event in events:
                 usage = event.usage or usage
                 output_chars += _output_chars(event)
+                finish_reason = event.finish_reason or finish_reason
+                if key:
+                    answer.append(event.delta.get("content") or "")
                 chunk = chunks.event(event)
                 if chunk:
                     yield chunk
@@ -143,6 +177,7 @@ class ChatPipeline:
             # Charge before the final event, so the client's next request sees the new total.
             finished = True
             await self._finish(trace, reservation, usage or _estimate(trace, request, output_chars), started)
+            self._remember(key, trace, "".join(answer), finish_reason)
             yield DONE
         except ProviderError as exc:
             # Too late to fall back. An error event with no [DONE] tells clients the answer is incomplete.
@@ -174,6 +209,17 @@ class ChatPipeline:
         """Record a stream the client stopped reading, then close the provider connection."""
         await self._finish(trace, reservation, usage, started, GeneratorExit())
         await events.aclose()
+
+    def _remember(
+        self, key: CacheKey | None, trace: RequestTrace, answer: str | None, finish_reason: str | None
+    ) -> None:
+        """Cache a complete answer in the background. Cut-off and refused answers are not kept."""
+        if self._cache and key and answer and finish_reason == "stop":
+            self._detach(self._cache.save(key, CachedAnswer(answer, trace.provider, trace.model)))
+
+    async def drain(self) -> None:
+        """Wait for background work at shutdown."""
+        await asyncio.gather(*self._detached, return_exceptions=True)
 
     def _detach(self, work: Coroutine[Any, Any, None]) -> None:
         task = asyncio.create_task(work)
@@ -226,8 +272,17 @@ def _headers(trace: RequestTrace) -> dict[str, str]:
         "X-Tomato-Provider": trace.provider,
         "X-Tomato-Model": trace.model,
         "X-Tomato-Fallback": str(trace.fallback).lower(),
+        "X-Tomato-Cache": "hit" if trace.cache_hit else "miss",
         "X-Tomato-Overhead-Ms": f"{trace.overhead_ms:.2f}",
     }
+
+
+async def _replay(cached: CachedAnswer) -> AsyncIterator[StreamEvent]:
+    """Stream a cached answer. Usage comes first, so it is never estimated and charged."""
+    yield StreamEvent(usage=Usage())
+    for start in range(0, len(cached.text), REPLAY_CHUNK_CHARS):
+        yield StreamEvent(delta={"content": cached.text[start : start + REPLAY_CHUNK_CHARS]})
+    yield StreamEvent(finish_reason="stop")
 
 
 def _completion_id() -> str:

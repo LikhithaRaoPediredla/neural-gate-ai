@@ -15,7 +15,11 @@ from neural_gate.common.db.session import close_database
 from neural_gate.common.redis_client import close_redis, get_redis
 from neural_gate.gateway.api import chat_routes, model_routes
 from neural_gate.gateway.auth import Authenticator
+from neural_gate.gateway.cache.semantic_cache import SemanticCache
+from neural_gate.gateway.embedder import Embedder
 from neural_gate.gateway.errors import register_error_handlers
+from neural_gate.gateway.guardrails.topics import TopicGuard
+from neural_gate.gateway.judge import Judge
 from neural_gate.gateway.limits.budget import BudgetGuard
 from neural_gate.gateway.limits.rate_limit import RateLimiter
 from neural_gate.gateway.pipeline import ChatPipeline
@@ -39,16 +43,31 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     redis = get_redis()
     exporter = TraceExporter(redis)
     exporter.start()
+    embedder = Embedder()
+    embedder.load()
+    executor = Executor(providers, redis, latency, settings)
+    judge = Judge(app.state.router, executor, settings.judge_timeout_seconds)
+    cache = SemanticCache(
+        embedder,
+        judge,
+        ttl_seconds=settings.cache_ttl_seconds,
+        min_similarity=settings.cache_min_similarity,
+        lookup_timeout_seconds=settings.cache_lookup_timeout_seconds,
+    )
     app.state.pipeline = ChatPipeline(
         app.state.router,
-        Executor(providers, redis, latency, settings),
+        executor,
         RateLimiter(redis),
         BudgetGuard(redis),
         exporter,
+        TopicGuard(embedder, judge),
+        cache if settings.cache_enabled else None,
     )
     logger.bind(providers=list(providers)).info("Gateway started")
     yield
+    await app.state.pipeline.drain()
     await exporter.stop()
+    embedder.close()
     for provider in providers.values():
         await provider.close()
     await close_http_client()

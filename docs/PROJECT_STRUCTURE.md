@@ -43,10 +43,12 @@ neural-gate-ai/
 │   │   ├── pipeline.py           the ordered steps of one request
 │   │   ├── auth.py               API key to team, cached in memory
 │   │   ├── errors.py             OpenAI-format error responses
+│   │   ├── embedder.py           Local text embeddings, shared by cache and topics
+│   │   ├── judge.py              Small-model yes/no checks for unclear cases
 │   │   ├── prompts.py            finds the live prompt version
 │   │   ├── limits/               rate_limit.py, budget.py
 │   │   ├── guardrails/           input.py, topics.py, output.py, json_schema.py
-│   │   ├── cache/                embedder.py, key.py, store.py
+│   │   ├── cache/                key.py, wording.py, semantic_cache.py
 │   │   ├── routing/              policy.py, executor.py, resilience.py, chaos.py
 │   │   ├── providers/            base.py, http_pool.py, anthropic.py, openai_compatible.py, mock.py, registry.py
 │   │   ├── streaming.py          SSE output

@@ -61,6 +61,13 @@ class Settings(BaseSettings):
     # Gateway
     default_max_tokens: int = 4096
     auth_cache_ttl_seconds: float = 10.0
+    judge_timeout_seconds: float = 2.0
+
+    # Semantic cache
+    cache_enabled: bool = True
+    cache_ttl_seconds: int = 3600
+    cache_min_similarity: float = 0.85
+    cache_lookup_timeout_seconds: float = 0.15
 
     # Control plane
     admin_api_token: str = ""

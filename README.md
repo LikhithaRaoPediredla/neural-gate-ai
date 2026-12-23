@@ -3,7 +3,7 @@
 An OpenAI-compatible LLM gateway for Tomato's product teams: one API in front of several providers,
 with routing, automatic fallback and a shared circuit breaker.
 
-The planned structure and scope are in [docs/PROJECT_STRUCTURE.md](docs/PROJECT_STRUCTURE.md).
+[Architecture](docs/ARCHITECTURE.md) · [Walkthrough](docs/WALKTHROUGH.md) · [Project structure](docs/PROJECT_STRUCTURE.md)
 
 ## Run it
 
@@ -30,9 +30,12 @@ To use real providers, add their keys to `.env`, set `ENABLE_MOCK_PROVIDERS=fals
 | Endpoint | Purpose |
 | --- | --- |
 | `POST /v1/chat/completions` | OpenAI-compatible chat, with streaming and tool calls |
-| `GET /v1/models` | Available models |
+| `GET /v1/models`, `GET /v1/usage` | Available models; the team's spend this month |
 | `POST /api/teams` | Create a team (admin token) |
 | `PUT /api/teams/{id}/policy` | Set a route to `cheapest`, `fastest` or `best_quality` (admin token) |
+| `/admin` | Dashboard and admin pages (admin token) |
+| `/mcp` | MCP server (team key or admin token) |
+| `POST /agent/chat` | Refund agent (admin token) |
 | `POST /api/eval/team`, `GET /api/eval/providers` | Test hooks, on when `EVAL_HOOKS_ENABLED=true` |
 
 A model name the gateway knows is tried first. Any other name, such as `auto`, is treated as a route
@@ -52,7 +55,7 @@ make test-stack   # contract tests against the running stack, using the OpenAI S
 - **Rate limit:** an exact 60-second sliding window per API key. A refusal is a 429 with `code: rate_limit_exceeded` and `Retry-After`.
 - **Budget:** monthly rupee and token limits per team, following the calendar month in India. A request reserves an estimate, then is charged what the provider reported. A refusal is a 429 with `code: budget_exceeded`. New requests are admitted while any budget is left, so the last ones can overshoot slightly.
 - **If Redis is down,** both limits allow requests rather than block every team.
-- **Personal data:** phone numbers, emails, Aadhaar and PAN in message text and tool-call arguments are replaced before a provider sees them. Images are not scanned.
+- **Personal data:** phone numbers, emails, Aadhaar and PAN in message text, English or Hindi, and tool-call arguments are replaced before a provider sees them. In Hindi this includes Devanagari digits, numbers read out as words ("नौ आठ सात…") and spoken addresses ("एट जीमेल डॉट कॉम"). Names, postal addresses and images are not detected.
 - **Traces:** one per request, buffered in memory, queued in Redis Streams and stored in Postgres by `trace-worker`. Requests never wait for them; if the buffer fills, traces are dropped and the number is logged.
 - **Reading them:** `GET /api/stats?hours=24` and `GET /api/traces?team_id=&session_id=`, with `Authorization: Bearer $ADMIN_API_TOKEN`. Send `X-Tomato-Session` to group the requests of one agent run.
 

@@ -1,6 +1,6 @@
 # Project structure
 
-Status: **confirmed 23 December 2026; built milestone by milestone, so some folders do not exist yet**
+Status: **confirmed 23 December 2026; the tree shows what is built**
 Deadline: 26 December 2026, 11:59 pm IST
 
 NeuralGate AI is Tomato's internal LLM platform. It is one Python package containing several
@@ -10,74 +10,53 @@ services. Every service runs from the same Docker image with a different start c
 
 ```text
 neural-gate-ai/
-├── README.md                     setup, live URL, load-test numbers
-├── Makefile                      make up, test, lint, seed, load
+├── README.md                     setup, features, load-test numbers
+├── Makefile                      make up, lint, test, test-stack
 ├── pyproject.toml, poetry.lock   one dependency set
-├── Dockerfile                    multi-stage build, non-root user
-├── docker-compose.yml            local stack
-├── docker-compose.prod.yml       deployment overrides
-├── alembic.ini
-├── .env.example                  every setting, no secrets
-├── .github/workflows/ci.yml      lint, tests, image build
-│
-├── config/
-│   ├── providers.yaml            providers, models, quality ranks
-│   └── prices.yaml               USD per token, fixed USD to INR rate
+├── Dockerfile                    multi-stage build, non-root user, embedding model included
+├── docker-compose.yml            the whole stack
+├── .env.example                  settings, no secrets
+├── .github/workflows/ci.yml      lint, unit tests, contract tests
+├── config/                       providers.yaml (models, quality), prices.yaml (USD, INR rate)
 │
 ├── src/neural_gate/
 │   ├── common/                   shared by every service
-│   │   ├── core/                 config.py, logger.py, provider_config.py, api_keys.py, health.py
-│   │   ├── db/
-│   │   │   ├── session.py
-│   │   │   ├── errors.py
-│   │   │   ├── tables/           one file per table
-│   │   │   └── repositories/     one file per table; the only place with SQL
-│   │   ├── redis_client.py
-│   │   ├── schemas/              openai.py, trace.py, policy.py
-│   │   ├── pii/                  patterns.py, hindi.py, redactor.py
-│   │   └── pricing.py            tokens to rupees
+│   │   ├── core/                 config, logger, provider_config, api_keys, admin_auth, health
+│   │   ├── db/                   session.py, errors.py
+│   │   │   ├── tables/           one file per subject
+│   │   │   └── repositories/     the only place with SQL
+│   │   ├── schemas/              openai.py, policy.py, trace.py
+│   │   ├── pii/                  patterns.py (English and Hindi), redactor.py
+│   │   └── periods.py, pricing.py, prompt_template.py, redis_client.py
 │   │
 │   ├── gateway/                  HOT PATH
 │   │   ├── main.py               app factory and lifespan
-│   │   ├── api/                  chat_routes.py, model_routes.py, health_routes.py
+│   │   ├── api/                  chat_routes.py, model_routes.py
 │   │   ├── pipeline.py           the ordered steps of one request
 │   │   ├── auth.py               API key to team, cached in memory
-│   │   ├── errors.py             OpenAI-format error responses
-│   │   ├── embedder.py           Local text embeddings, shared by cache and topics
-│   │   ├── judge.py              Small-model yes/no checks for unclear cases
+│   │   ├── embedder.py           local embeddings, shared by cache and topics
+│   │   ├── judge.py              small-model yes/no checks for unclear cases
 │   │   ├── prompts.py            finds the live prompt version
 │   │   ├── limits/               rate_limit.py, budget.py
-│   │   ├── guardrails/           input.py, topics.py, output.py, json_schema.py
+│   │   ├── guardrails/           input.py, topics.py, output.py
 │   │   ├── cache/                key.py, wording.py, semantic_cache.py
 │   │   ├── routing/              policy.py, executor.py, resilience.py, chaos.py
-│   │   ├── providers/            base.py, http_pool.py, anthropic.py, openai_compatible.py, mock.py, registry.py
-│   │   ├── streaming.py          SSE output
-│   │   └── tracing.py            in-memory buffer to Redis Streams
+│   │   ├── providers/            anthropic.py, openai_compatible.py, mock.py, and their base
+│   │   └── errors.py, streaming.py, tracing.py
 │   │
-│   ├── control_plane/
-│   │   ├── main.py
-│   │   ├── api/                  team, policy, prompt, eval, dashboard and eval-hook routes
-│   │   ├── services/             business rules between routes and repositories
-│   │   ├── templates/            admin pages and dashboard
-│   │   └── static/
-│   │
+│   ├── control_plane/            api/, services/, static/ (dashboard)
 │   ├── trace_worker/             main.py, consumer.py
-│   ├── eval_runner/              main.py, runner.py, scorers.py, compare.py
-│   ├── refund_agent/             main.py, agent.py, tools.py, orders_db.py
-│   └── mcp_server/               main.py, tools.py
+│   ├── eval_runner/              main.py, runner.py, grading.py
+│   ├── refund_agent/             main.py, agent.py, tools.py, policy.py, setup.py
+│   └── mcp_server/               main.py
 │
 ├── migrations/                   Alembic
-├── seeds/                        demo teams, orders, prompts, eval datasets
-├── infra/                        Caddyfile, deploy script
-├── perf/                         load test, SLO check, results summary
+├── infra/                        Caddyfile, caddy.Dockerfile
+├── scripts/                      load_test.py
 ├── tests/                        mirrors src/neural_gate, plus:
-│   ├── conftest.py
-│   ├── integration/              real Postgres and Redis, mock provider
-│   └── contract/                 the brief's API, chaos header and test hooks
-└── docs/
-    ├── PROJECT_STRUCTURE.md      this file
-    ├── ARCHITECTURE.md
-    └── WALKTHROUGH.md            answers to the four walkthrough questions
+│   ├── contract/                 the running stack, through its public address
+│   └── quality/                  the real embedding model on hard cases
+└── docs/                         this file, ARCHITECTURE.md, WALKTHROUGH.md
 ```
 
 ## Rules that keep it tidy
@@ -98,10 +77,10 @@ neural-gate-ai/
 | `trace_worker` | Moves traces from Redis to Postgres | Live traffic continues; the dashboard falls behind |
 | `eval_runner` | Compares prompt versions and models | Live traffic continues; evals wait |
 | `refund_agent` | Reference app that calls LLMs only through the gateway | Only the demo is affected |
-| `mcp_server` | Bonus: answers questions about spend and usage | Only the bonus is affected |
+| `mcp_server` | Bonus: models, prompts and spend reports as MCP tools | Only the bonus is affected |
 
 Caddy sits in front and gives the graders one HTTPS address: `/v1` goes to the gateway, and `/api`
-and `/admin` go to the control plane.
+and `/admin` go to the control plane, `/agent` to the refund agent and `/mcp` to the MCP server.
 
 ## Carried over from the reference projects
 
@@ -118,7 +97,7 @@ and `/admin` go to the control plane.
 | App factory, lifespan, separate `/health/live` and `/health/ready` | Every HTTP service |
 | Admin token that fails closed | Control plane |
 | Multi-stage Dockerfile, non-root user, health check | One image for all services |
-| Mock upstream, SLO check and saved results in `perf/` | Load test for the 50 ms target |
+| Mock upstream for load tests | `scripts/load_test.py`, for the 50 ms target |
 | Tests that mirror the source folders | Same |
 
 | Changed or left out | Reason |
@@ -131,7 +110,7 @@ and `/admin` go to the control plane.
 | Jenkins and SonarQube | GitHub Actions needs no server |
 | pandas and plotly | SQL computes the percentiles |
 
-New libraries: `redis`, `pgvector`, `alembic`, `fastembed` (local embeddings), `jsonschema`, `jinja2`,
+New libraries: `redis`, `pgvector`, `alembic`, `fastembed` (local embeddings), `jsonschema`,
 `anthropic` and `mcp`. The `openai` SDK is used only in tests, to prove compatibility.
 
 ## LLM providers

@@ -3,7 +3,7 @@
 An OpenAI-compatible LLM gateway for Tomato's product teams: one API in front of several providers,
 with routing, automatic fallback and a shared circuit breaker.
 
-[Architecture](docs/ARCHITECTURE.md) · [Walkthrough](docs/WALKTHROUGH.md) · [Code guide](docs/CODE_GUIDE.md) · [Project structure](docs/PROJECT_STRUCTURE.md)
+[Architecture](docs/ARCHITECTURE.md) · [Walkthrough](docs/WALKTHROUGH.md) · [Code guide](docs/CODE_GUIDE.md) · [Semantic cache](docs/SEMANTIC_CACHE.md) · [Database](docs/DATABASE.md) · [Project structure](docs/PROJECT_STRUCTURE.md)
 
 ## Run it
 

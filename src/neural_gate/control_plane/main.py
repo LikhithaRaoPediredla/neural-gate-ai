@@ -11,10 +11,10 @@ from starlette_context.middleware import RawContextMiddleware
 from neural_gate.common.core import health
 from neural_gate.common.core.config import get_settings
 from neural_gate.common.core.logger import logger
-from neural_gate.common.db.errors import TeamNameConflictError, TeamNotFoundError
+from neural_gate.common.db.errors import ConflictError, NotFoundError
 from neural_gate.common.db.session import close_database
 from neural_gate.common.redis_client import close_redis
-from neural_gate.control_plane.api import eval_hook_routes, stats_routes, team_routes
+from neural_gate.control_plane.api import eval_hook_routes, prompt_routes, stats_routes, team_routes
 
 
 @asynccontextmanager
@@ -31,17 +31,18 @@ def create_app() -> FastAPI:
         RawContextMiddleware, plugins=(plugins.RequestIdPlugin(force_new_uuid=True, validate=False),)
     )
     app.include_router(team_routes.router)
+    app.include_router(prompt_routes.router)
     app.include_router(stats_routes.router)
     app.include_router(health.router)
     if get_settings().eval_hooks_enabled:
         app.include_router(eval_hook_routes.router)
 
-    @app.exception_handler(TeamNotFoundError)
-    async def handle_not_found(_: Request, exc: TeamNotFoundError) -> JSONResponse:
+    @app.exception_handler(NotFoundError)
+    async def handle_not_found(_: Request, exc: NotFoundError) -> JSONResponse:
         return JSONResponse({"detail": str(exc)}, status_code=404)
 
-    @app.exception_handler(TeamNameConflictError)
-    async def handle_conflict(_: Request, exc: TeamNameConflictError) -> JSONResponse:
+    @app.exception_handler(ConflictError)
+    async def handle_conflict(_: Request, exc: ConflictError) -> JSONResponse:
         return JSONResponse({"detail": str(exc)}, status_code=409)
 
     return app

@@ -42,4 +42,6 @@ class Trace(SQLModel, table=True):
     fallback: bool = Field(sa_column=Column(Boolean, nullable=False))
     pii_redacted: int = Field(sa_column=Column(Integer, nullable=False))
     json_repaired: bool = Field(sa_column=Column(Boolean, nullable=False, server_default="false"))
+    prompt_name: str = Field(sa_column=Column(Text, nullable=False, server_default=""))
+    prompt_version: int = Field(sa_column=Column(Integer, nullable=False, server_default="0"))
     attempts: list[dict[str, Any]] = Field(sa_column=Column(JSONB, nullable=False))

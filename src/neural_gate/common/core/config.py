@@ -69,6 +69,9 @@ class Settings(BaseSettings):
     cache_min_similarity: float = 0.85
     cache_lookup_timeout_seconds: float = 0.15
 
+    # Evaluation runner
+    gateway_url: str = "http://localhost:8080"
+
     # Control plane
     admin_api_token: str = ""
     eval_hooks_enabled: bool = False

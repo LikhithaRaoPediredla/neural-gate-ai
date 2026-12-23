@@ -1,6 +1,6 @@
 """The ordered steps of one chat request.
 
-Rate limit, redaction, blocked topics, routing plan, budget, cache, provider call, then
+Rate limit, registered prompt, redaction, blocked topics, routing plan, budget, cache, provider call, then
 charging and tracing. The budget comes before the cache so that a team over its budget
 always gets a clear refusal.
 """
@@ -27,6 +27,7 @@ from neural_gate.gateway.guardrails.output import InvalidJsonError, JsonGuard, r
 from neural_gate.gateway.guardrails.topics import TopicGuard
 from neural_gate.gateway.limits.budget import BudgetGuard, Reservation
 from neural_gate.gateway.limits.rate_limit import RateLimiter
+from neural_gate.gateway.prompts import PromptStore
 from neural_gate.gateway.providers.base import ProviderError
 from neural_gate.gateway.routing.executor import Execution, Executor
 from neural_gate.gateway.routing.policy import Candidate, Router
@@ -47,6 +48,7 @@ class ChatPipeline:
         rate_limiter: RateLimiter,
         budget: BudgetGuard,
         exporter: TraceExporter,
+        prompts: PromptStore,
         topics: TopicGuard,
         cache: SemanticCache | None,
     ) -> None:
@@ -55,6 +57,7 @@ class ChatPipeline:
         self._rate_limiter = rate_limiter
         self._budget = budget
         self._exporter = exporter
+        self._prompts = prompts
         self._topics = topics
         self._cache = cache
         self._detached: set[asyncio.Task[None]] = set()
@@ -83,6 +86,9 @@ class ChatPipeline:
         try:
             limit = await self._rate_limiter.check(team)
             json_guard = JsonGuard.for_request(request)
+            request, trace.prompt_name, trace.prompt_version = await self._prompts.apply(
+                request, team.team_id
+            )
             request, trace.pii_redacted = redact_request(request)
             await self._topics.check(request, team, chaos)
             strategy, candidates = self._router.plan(request.model, team, request.stream)
@@ -93,7 +99,8 @@ class ChatPipeline:
 
             # A chaos request must exercise the providers, so it neither reads nor fills the cache.
             cacheable = self._cache and use_cache and not chaos
-            key = build_key(request, team.team_id, strategy.value) if cacheable else None
+            prompt_version = f"{trace.prompt_name}@{trace.prompt_version}"
+            key = build_key(request, team.team_id, strategy.value, prompt_version) if cacheable else None
             cached = await self._cache.find(key) if self._cache and key else None
             if cached:
                 key = None
@@ -318,7 +325,9 @@ def _describe_error(trace: RequestTrace, error: BaseException) -> None:
 
 
 def _headers(trace: RequestTrace) -> dict[str, str]:
+    prompt = {"X-Tomato-Prompt": f"{trace.prompt_name}@{trace.prompt_version}"} if trace.prompt_name else {}
     return {
+        **prompt,
         "X-Tomato-Provider": trace.provider,
         "X-Tomato-Model": trace.model,
         "X-Tomato-Fallback": str(trace.fallback).lower(),

@@ -55,8 +55,8 @@ def test_time_sensitive_prompts():
     assert not is_time_sensitive("What is the capital of France?")
 
 
-def key(make_request, team_id=1, strategy="cheapest", **fields):
-    return build_key(make_request(**fields), team_id, strategy)
+def key(make_request, team_id=1, strategy="cheapest", prompt_version="", **fields):
+    return build_key(make_request(**fields), team_id, strategy, prompt_version)
 
 
 def test_scope_separates_contexts_but_not_streaming(make_request):
@@ -69,8 +69,9 @@ def test_scope_separates_contexts_but_not_streaming(make_request):
         key(make_request, messages=[question], temperature=0.1),
         key(make_request, messages=[question], max_tokens=5),
         key(make_request, messages=[question], strategy="fastest"),
+        key(make_request, messages=[question], prompt_version="p@2"),
     ]
-    assert len({k.scope_hash for k in [base, *others]}) == 6
+    assert len({k.scope_hash for k in [base, *others]}) == 7
 
 
 def test_uncacheable_requests(make_request):

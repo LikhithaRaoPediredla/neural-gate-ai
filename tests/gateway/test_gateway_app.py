@@ -17,6 +17,7 @@ from neural_gate.gateway.limits.budget import Reservation
 from neural_gate.gateway.limits.rate_limit import RateLimitStatus
 from neural_gate.gateway.main import create_app
 from neural_gate.gateway.pipeline import ChatPipeline
+from neural_gate.gateway.prompts import LoadedPrompt, PromptStore
 from neural_gate.gateway.providers.base import ProviderError
 from neural_gate.gateway.routing.executor import Executor
 from neural_gate.gateway.routing.policy import LatencyTracker, Router
@@ -82,6 +83,12 @@ def limiter():
     return FakeLimiter()
 
 
+async def load_prompt(team_id, name, version) -> LoadedPrompt | None:
+    if name != "greet":
+        return None
+    return LoadedPrompt(version or 2, [{"role": "system", "content": "Greet {{ who }}"}])
+
+
 class FakeCache:
     def __init__(self) -> None:
         self.answers: dict[str, CachedAnswer] = {}
@@ -120,6 +127,7 @@ def make_client(specs, prices, team, monkeypatch, recorder, budget, limiter, cac
             limiter,
             budget,
             recorder,
+            PromptStore(load_prompt),
             TopicGuard(None, None),
             cache,
         )
@@ -440,3 +448,27 @@ async def test_valid_json_needs_no_repair(make_client, traces):
     assert (await client.post("/v1/chat/completions", json=JSON_BODY)).status_code == 200
     assert providers["alpha"].calls == 1
     assert not traces[0].json_repaired
+
+
+async def test_registered_prompt_comes_first_and_is_traced(make_client, traces):
+    client, providers = make_client()
+    prompt = {"name": "greet", "variables": {"who": "a@b.com"}}
+    response = await client.post("/v1/chat/completions", json={**BODY, "prompt": prompt})
+    sent = providers["alpha"].requests[0].messages
+    assert [(m.role, m.content) for m in sent] == [("system", "Greet <EMAIL>"), ("user", "Hello there")]
+    assert response.headers["x-tomato-prompt"] == "greet@2"
+    assert (traces[0].prompt_name, traces[0].prompt_version) == ("greet", 2)
+
+
+@pytest.mark.parametrize(
+    ("body", "status", "code"),
+    [
+        ({"messages": []}, 400, "invalid_request"),
+        ({"prompt": {"name": "greet"}}, 400, "missing_variables"),
+        ({"prompt": {"name": "other"}}, 404, "prompt_not_found"),
+    ],
+)
+async def test_unusable_prompts(make_client, body, status, code):
+    client, _ = make_client()
+    response = await client.post("/v1/chat/completions", json={"model": "auto", **body})
+    assert (response.status_code, response.json()["error"]["code"]) == (status, code)

@@ -76,3 +76,13 @@ The small-model checks are logged and not charged to the team.
 ## JSON answers
 
 With `response_format` set to `json_object` or `json_schema`, the gateway checks the answer. An invalid one gets a single repair attempt, and both attempts are charged. If the repair also fails, the request ends with a 502 and `code: invalid_json_output`, so clients never receive invalid JSON. Streamed JSON is sent once it has been checked.
+
+## Prompts and evaluations
+
+All of these need the admin token.
+
+- **Versions:** `POST /api/teams/{id}/prompts` stores a prompt with `{{ variables }}`. Posting the same name again adds a version; versions never change.
+- **Using one:** send `"prompt": {"name": "reply", "variables": {...}}` to `/v1/chat/completions`. Add `"version": 2` to pin a version. The response carries `X-Tomato-Prompt: reply@2`.
+- **Promoting:** `POST /api/teams/{id}/prompts/{name}/promote` makes a version live in every gateway worker at once, without a deploy. Promoting an older version rolls back.
+- **Datasets:** `PUT /api/teams/{id}/datasets`. Each case has variables, an optional input, the expected answer and a check: `contains`, `exact`, `json` or `judge` (a model compares the meaning).
+- **Evaluations:** `POST /api/teams/{id}/evals` with versions and models. `GET /api/teams/{id}/evals/{run_id}` compares accuracy, median latency and cost for each version and model. Runs go through the gateway, so they use the team's budget and appear in its traces. An answer from a fallback model is not counted for the model being compared.

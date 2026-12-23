@@ -22,8 +22,12 @@ class CacheKey:
         return _hash(self.prompt)
 
 
-def build_key(request: ChatCompletionRequest, team_id: int, strategy: str) -> CacheKey | None:
+def build_key(
+    request: ChatCompletionRequest, team_id: int, strategy: str, prompt_version: str = ""
+) -> CacheKey | None:
     """Return the key, or None when the answer must be fresh.
+
+    ``prompt_version`` keeps a promoted prompt from being answered with its predecessor's answers.
 
     The request is already redacted. Two people's numbers can both read ``<PHONE>``, which is
     safe: the provider only ever saw the placeholder, so the answer cannot depend on the number.
@@ -38,6 +42,7 @@ def build_key(request: ChatCompletionRequest, team_id: int, strategy: str) -> Ca
         return None
     scope = {
         "strategy": strategy,
+        "prompt_version": prompt_version,
         "options": request.model_dump(mode="json", exclude=_NOT_IN_SCOPE, exclude_none=True),
         "context": [message.model_dump(mode="json", exclude_none=True) for message in request.messages[:-1]],
     }

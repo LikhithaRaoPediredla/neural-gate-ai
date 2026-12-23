@@ -23,6 +23,7 @@ from neural_gate.gateway.judge import Judge
 from neural_gate.gateway.limits.budget import BudgetGuard
 from neural_gate.gateway.limits.rate_limit import RateLimiter
 from neural_gate.gateway.pipeline import ChatPipeline
+from neural_gate.gateway.prompts import PromptStore
 from neural_gate.gateway.providers.http_pool import close_http_client
 from neural_gate.gateway.providers.registry import build_providers
 from neural_gate.gateway.routing.executor import Executor
@@ -54,12 +55,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         min_similarity=settings.cache_min_similarity,
         lookup_timeout_seconds=settings.cache_lookup_timeout_seconds,
     )
+    prompts = PromptStore()
+    prompts.start(redis)
     app.state.pipeline = ChatPipeline(
         app.state.router,
         executor,
         RateLimiter(redis),
         BudgetGuard(redis),
         exporter,
+        prompts,
         TopicGuard(embedder, judge),
         cache if settings.cache_enabled else None,
     )
@@ -67,6 +71,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     yield
     await app.state.pipeline.drain()
     await exporter.stop()
+    prompts.stop()
     embedder.close()
     for provider in providers.values():
         await provider.close()

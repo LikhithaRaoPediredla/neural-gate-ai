@@ -24,11 +24,20 @@ class ChatMessage(BaseModel):
         return self.content or ""
 
 
+class PromptReference(BaseModel):
+    """A registered prompt. Without a version, the live one is used."""
+
+    name: str
+    version: int | None = Field(default=None, ge=1)
+    variables: dict[str, str | int | float | bool] = Field(default_factory=dict)
+
+
 class ChatCompletionRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     model: str
-    messages: list[ChatMessage] = Field(min_length=1)
+    messages: list[ChatMessage] = Field(default_factory=list)
+    prompt: PromptReference | None = Field(default=None, description="Extension to the OpenAI format")
     stream: bool = False
     stream_options: dict[str, Any] | None = None
     tools: list[dict[str, Any]] | None = None

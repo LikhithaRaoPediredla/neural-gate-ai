@@ -4,6 +4,9 @@ from redis.asyncio import BlockingConnectionPool, Redis
 
 from neural_gate.common.core.config import get_settings
 
+# Carries "team_id:prompt_name" whenever a prompt version goes live.
+PROMPT_CHANNEL = "prompt-changes"
+
 _client: Redis | None = None
 
 

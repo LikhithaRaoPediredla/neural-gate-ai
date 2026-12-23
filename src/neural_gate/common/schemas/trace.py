@@ -35,6 +35,8 @@ class RequestTrace:
     fallback: bool = False
     pii_redacted: int = 0
     json_repaired: bool = False
+    prompt_name: str = ""
+    prompt_version: int = 0
     attempts: list[dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:

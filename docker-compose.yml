@@ -85,6 +85,14 @@ services:
       migrate: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
 
+  eval-runner:
+    <<: *app
+    environment: { <<: *env, SERVICE_NAME: eval-runner, GATEWAY_URL: "http://gateway:8080" }
+    command: ["python", "-m", "neural_gate.eval_runner.main"]
+    healthcheck: { disable: true }
+    depends_on:
+      gateway: { condition: service_healthy }
+
   caddy:
     build: { context: ., dockerfile: infra/caddy.Dockerfile }
     restart: unless-stopped

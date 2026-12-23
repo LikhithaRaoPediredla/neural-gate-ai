@@ -16,11 +16,14 @@ from neural_gate.common.redis_client import close_redis, get_redis
 from neural_gate.gateway.api import chat_routes, model_routes
 from neural_gate.gateway.auth import Authenticator
 from neural_gate.gateway.errors import register_error_handlers
+from neural_gate.gateway.limits.budget import BudgetGuard
+from neural_gate.gateway.limits.rate_limit import RateLimiter
 from neural_gate.gateway.pipeline import ChatPipeline
 from neural_gate.gateway.providers.http_pool import close_http_client
 from neural_gate.gateway.providers.registry import build_providers
 from neural_gate.gateway.routing.executor import Executor
 from neural_gate.gateway.routing.policy import LatencyTracker, Router
+from neural_gate.gateway.tracing import TraceExporter
 
 
 @asynccontextmanager
@@ -33,9 +36,19 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     latency = LatencyTracker()
     app.state.authenticator = Authenticator()
     app.state.router = Router(specs, get_price_book(), latency)
-    app.state.pipeline = ChatPipeline(app.state.router, Executor(providers, get_redis(), latency, settings))
+    redis = get_redis()
+    exporter = TraceExporter(redis)
+    exporter.start()
+    app.state.pipeline = ChatPipeline(
+        app.state.router,
+        Executor(providers, redis, latency, settings),
+        RateLimiter(redis),
+        BudgetGuard(redis),
+        exporter,
+    )
     logger.bind(providers=list(providers)).info("Gateway started")
     yield
+    await exporter.stop()
     for provider in providers.values():
         await provider.close()
     await close_http_client()

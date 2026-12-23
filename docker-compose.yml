@@ -76,6 +76,15 @@ services:
       migrate: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
 
+  trace-worker:
+    <<: *app
+    environment: { <<: *env, SERVICE_NAME: trace-worker }
+    command: ["python", "-m", "neural_gate.trace_worker.main"]
+    healthcheck: { disable: true }
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
   caddy:
     build: { context: ., dockerfile: infra/caddy.Dockerfile }
     restart: unless-stopped

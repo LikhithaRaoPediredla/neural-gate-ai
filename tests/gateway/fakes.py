@@ -53,6 +53,7 @@ class ScriptedProvider(LLMProvider):
         self.fail_after_first = fail_after_first
         self.hang = hang
         self.calls = 0
+        self.requests: list[Any] = []
         self.closed_streams = 0
 
     def _next(self) -> str:
@@ -63,12 +64,14 @@ class ScriptedProvider(LLMProvider):
         return outcome
 
     async def complete(self, request, model) -> CompletionResult:
+        self.requests.append(request)
         text = self._next()
         if self.hang:
             await asyncio.sleep(60)
         return CompletionResult({"role": "assistant", "content": text}, "stop", Usage(10, 5))
 
     async def stream(self, request, model):
+        self.requests.append(request)
         try:
             text = self._next()
             if self.hang:

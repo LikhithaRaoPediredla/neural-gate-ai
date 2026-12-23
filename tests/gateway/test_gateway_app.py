@@ -1,13 +1,18 @@
 """The gateway app end to end, with fake providers and Redis."""
 
+import asyncio
 import json
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
 from neural_gate.common.core.config import Settings
+from neural_gate.common.schemas.trace import RequestTrace
 from neural_gate.gateway import pipeline as pipeline_module
 from neural_gate.gateway.auth import Authenticator
+from neural_gate.gateway.errors import GatewayError
+from neural_gate.gateway.limits.budget import Reservation
+from neural_gate.gateway.limits.rate_limit import RateLimitStatus
 from neural_gate.gateway.main import create_app
 from neural_gate.gateway.pipeline import ChatPipeline
 from neural_gate.gateway.providers.base import ProviderError
@@ -23,21 +28,60 @@ def unavailable() -> ProviderError:
     return ProviderError("down", status=503)
 
 
+class Recorder:
+    """Stands in for the trace exporter."""
+
+    def __init__(self) -> None:
+        self.traces: list[RequestTrace] = []
+
+    def submit(self, trace: RequestTrace) -> None:
+        self.traces.append(trace)
+
+
+class FakeBudget:
+    def __init__(self) -> None:
+        self.settled: list[tuple] = []
+        self.error: GatewayError | None = None
+
+    async def reserve(self, team, estimate, cost) -> Reservation:
+        if self.error:
+            raise self.error
+        return Reservation(team.team_id, "2026-12", "held")
+
+    async def settle(self, reservation, usage, cost) -> None:
+        self.settled.append((reservation.member, usage, cost))
+
+
+class FakeLimiter:
+    def __init__(self) -> None:
+        self.result: RateLimitStatus | None = None
+
+    async def check(self, team) -> RateLimitStatus | None:
+        return self.result
+
+
 @pytest.fixture
-def traces(monkeypatch):
-    seen = []
-    original = ChatPipeline._finish
-
-    def spy(trace, *args, **kwargs):
-        original(trace, *args, **kwargs)
-        seen.append(trace)
-
-    monkeypatch.setattr(ChatPipeline, "_finish", staticmethod(spy))
-    return seen
+def recorder():
+    return Recorder()
 
 
 @pytest.fixture
-def make_client(specs, prices, team, monkeypatch, traces):
+def traces(recorder):
+    return recorder.traces
+
+
+@pytest.fixture
+def budget():
+    return FakeBudget()
+
+
+@pytest.fixture
+def limiter():
+    return FakeLimiter()
+
+
+@pytest.fixture
+def make_client(specs, prices, team, monkeypatch, recorder, budget, limiter):
     monkeypatch.setattr(pipeline_module, "cost_micro_inr", lambda *_: 7)
 
     def _make(**overrides) -> tuple[AsyncClient, dict[str, ScriptedProvider]]:
@@ -53,7 +97,11 @@ def make_client(specs, prices, team, monkeypatch, traces):
         app.state.authenticator = Authenticator(loader)
         app.state.router = Router(specs, prices, latency)
         app.state.pipeline = ChatPipeline(
-            app.state.router, Executor(providers, FakeRedis(), latency, settings)
+            app.state.router,
+            Executor(providers, FakeRedis(), latency, settings),
+            limiter,
+            budget,
+            recorder,
         )
         return AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers=AUTH), providers
 
@@ -228,3 +276,62 @@ async def test_models_list_includes_auto(make_client):
     client, _ = make_client()
     ids = [m["id"] for m in (await client.get("/v1/models")).json()["data"]]
     assert ids == ["auto", "alpha-model", "beta-model", "gamma-model"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_usage_is_charged_once(make_client, budget, stream):
+    client, _ = make_client()
+    await client.post("/v1/chat/completions", json={**BODY, "stream": stream})
+    [(member, usage, cost)] = budget.settled
+    assert (member, usage.prompt_tokens, usage.completion_tokens, cost) == ("held", 10, 5, 7)
+
+
+async def test_failed_requests_release_the_reservation_without_a_charge(make_client, budget):
+    client, _ = make_client(**{n: ScriptedProvider(n, unavailable()) for n in ("alpha", "beta", "gamma")})
+    await client.post("/v1/chat/completions", json=BODY)
+    assert budget.settled == [("held", None, 0)]
+
+
+async def test_exhausted_budget_never_reaches_a_provider(make_client, budget, traces):
+    budget.error = GatewayError(429, "used up", error_type="insufficient_quota", code="budget_exceeded")
+    client, providers = make_client()
+    response = await client.post("/v1/chat/completions", json=BODY)
+    assert response.status_code == 429
+    assert sum(p.calls for p in providers.values()) == 0
+    assert (traces[0].status, traces[0].error) == ("rejected", "budget_exceeded")
+    assert budget.settled == []
+
+
+async def test_rate_limit_headers(make_client, limiter):
+    limiter.result = RateLimitStatus(limit=5, remaining=4)
+    client, _ = make_client()
+    response = await client.post("/v1/chat/completions", json=BODY)
+    assert response.headers["x-ratelimit-remaining-requests"] == "4"
+
+
+async def test_providers_never_see_personal_data(make_client, traces):
+    client, providers = make_client()
+    messages = [{"role": "user", "content": "I am a@b.com, call 9876543210"}]
+    await client.post(
+        "/v1/chat/completions",
+        json={"model": "auto", "messages": messages},
+        headers={"X-Tomato-Session": "refund-7"},
+    )
+    assert providers["alpha"].requests[0].messages[0].content == "I am <EMAIL>, call <PHONE>"
+    assert traces[0].pii_redacted == 2
+    assert traces[0].session_id == "refund-7"
+
+
+async def test_abandoned_stream_is_charged_and_closed(make_client, budget, traces, make_request, team):
+    client, providers = make_client()
+    pipeline = client._transport.app.state.pipeline
+    response = await pipeline.handle(make_request(stream=True), team, chaos=frozenset(), request_id="r")
+    body = response.body_iterator
+    await anext(body)
+    await anext(body)
+    await body.aclose()
+    await asyncio.gather(*pipeline._detached)
+    assert traces[0].error == "client_disconnected"
+    assert traces[0].usage_estimated
+    assert len(budget.settled) == 1
+    assert providers["alpha"].closed_streams == 1

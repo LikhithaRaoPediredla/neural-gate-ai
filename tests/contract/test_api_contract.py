@@ -1,6 +1,7 @@
 """The brief's contract, checked through Caddy with the official OpenAI SDK."""
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import openai
@@ -108,3 +109,40 @@ def test_errors_are_typed_for_the_openai_sdk(client):
         client.with_options(api_key="wrong").chat.completions.create(model="auto", messages=USER)
     with pytest.raises(openai.BadRequestError):
         client.chat.completions.create(model="auto", messages=[])
+
+
+def call(key: str, **body) -> httpx.Response:
+    return httpx.post(
+        f"{BASE_URL}/v1/chat/completions",
+        json={"model": "auto", "messages": USER, **body},
+        headers={"Authorization": f"Bearer {key}"},
+        timeout=90,
+    )
+
+
+def test_rate_limit_is_exact():
+    key = create_team(rpm=3)
+    responses = [call(key) for _ in range(5)]
+    assert [r.status_code for r in responses] == [200, 200, 200, 429, 429]
+    assert responses[-1].json()["error"]["code"] == "rate_limit_exceeded"
+    assert 1 <= int(responses[-1].headers["retry-after"]) <= 60
+
+
+def test_rate_limit_holds_under_concurrency():
+    key = create_team(rpm=5)
+    with ThreadPoolExecutor(20) as pool:
+        codes = list(pool.map(lambda _: call(key).status_code, range(20)))
+    assert sorted(codes) == [200] * 5 + [429] * 15
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_budget_allows_the_first_request_then_stops(stream):
+    key = create_team(budget_inr=0.000001)
+    assert call(key, stream=stream).status_code == 200
+    refused = call(key, stream=stream)
+    assert refused.status_code == 429
+    assert refused.json()["error"]["code"] == "budget_exceeded"
+
+
+def test_zero_budget_refuses_everything():
+    assert call(create_team(budget_inr=0)).status_code == 429

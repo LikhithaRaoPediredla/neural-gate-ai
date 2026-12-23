@@ -1,6 +1,7 @@
 """The admin API against real Postgres, and its effect on routing."""
 
 import os
+import time
 import uuid
 
 import httpx
@@ -50,3 +51,29 @@ def test_team_lifecycle(admin):
 
 def test_unknown_team(admin):
     assert admin.post("/api/teams/999999999/keys", json={}).status_code == 404
+
+
+def wait_for_traces(admin, team_id: int, count: int) -> list[dict]:
+    for _ in range(50):
+        traces = admin.get("/api/traces", params={"team_id": team_id}).json()
+        if len(traces) >= count:
+            return traces
+        time.sleep(0.1)
+    raise AssertionError(f"only {len(traces)} of {count} traces arrived")
+
+
+def test_traces_match_what_clients_were_told(admin):
+    name = f"team-{uuid.uuid4().hex[:8]}"
+    team = admin.post("/api/teams", json={"name": name, "rpm": 4}).json()
+    bodies = [chat(team["api_key"], "auto") for _ in range(5)]
+    assert [b.status_code for b in bodies] == [200] * 4 + [429]
+
+    traces = wait_for_traces(admin, team["team_id"], 5)
+    assert {t["request_id"] for t in traces} == {b.headers["x-request-id"] for b in bodies}
+    told = sum(b.json()["usage"]["total_tokens"] for b in bodies[:4])
+    assert sum(t["prompt_tokens"] + t["completion_tokens"] for t in traces) == told
+
+    row = next(t for t in admin.get("/api/stats").json()["teams"] if t["team_id"] == team["team_id"])
+    assert (row["requests"], row["rejected"], row["errors"], row["tokens"]) == (5, 1, 0, told)
+    assert row["spend_inr"] > 0
+    assert row["p95_ms"] >= row["p50_ms"] > 0

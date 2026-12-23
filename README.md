@@ -46,3 +46,12 @@ make lint
 make test         # unit tests
 make test-stack   # contract tests against the running stack, using the OpenAI SDK
 ```
+
+## Limits, budgets and traces
+
+- **Rate limit:** an exact 60-second sliding window per API key. A refusal is a 429 with `code: rate_limit_exceeded` and `Retry-After`.
+- **Budget:** monthly rupee and token limits per team, following the calendar month in India. A request reserves an estimate, then is charged what the provider reported. A refusal is a 429 with `code: budget_exceeded`. New requests are admitted while any budget is left, so the last ones can overshoot slightly.
+- **If Redis is down,** both limits allow requests rather than block every team.
+- **Personal data:** phone numbers, emails, Aadhaar and PAN in message text and tool-call arguments are replaced before a provider sees them. Images are not scanned.
+- **Traces:** one per request, buffered in memory, queued in Redis Streams and stored in Postgres by `trace-worker`. Requests never wait for them; if the buffer fills, traces are dropped and the number is logged.
+- **Reading them:** `GET /api/stats?hours=24` and `GET /api/traces?team_id=&session_id=`, with `Authorization: Bearer $ADMIN_API_TOKEN`. Send `X-Tomato-Session` to group the requests of one agent run.

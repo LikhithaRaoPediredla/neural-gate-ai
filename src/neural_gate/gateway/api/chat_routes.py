@@ -18,7 +18,12 @@ async def create_chat_completion(
     request: Request,
     team: TeamContext = Depends(require_team),
     x_tomato_chaos: str | None = Header(default=None),
+    x_tomato_session: str = Header(default="", max_length=128),
 ) -> Response:
     return await request.app.state.pipeline.handle(
-        payload, team, parse_chaos_header(x_tomato_chaos), context.get("X-Request-ID", "")
+        payload,
+        team,
+        chaos=parse_chaos_header(x_tomato_chaos),
+        request_id=context.get("X-Request-ID", ""),
+        session_id=x_tomato_session,
     )

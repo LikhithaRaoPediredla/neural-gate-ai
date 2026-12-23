@@ -1,9 +1,13 @@
-"""The ordered steps of one chat request."""
+"""The ordered steps of one chat request.
 
+Rate limit, redaction, routing plan, budget, provider call, then charging and tracing.
+"""
+
+import asyncio
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Coroutine
 from typing import Any
 
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -14,22 +18,44 @@ from neural_gate.common.schemas.openai import ChatCompletionRequest, StreamEvent
 from neural_gate.common.schemas.policy import TeamContext
 from neural_gate.common.schemas.trace import RequestTrace
 from neural_gate.gateway.errors import GatewayError
+from neural_gate.gateway.guardrails.input import redact_request
+from neural_gate.gateway.limits.budget import BudgetGuard, Reservation
+from neural_gate.gateway.limits.rate_limit import RateLimiter
 from neural_gate.gateway.providers.base import ProviderError
 from neural_gate.gateway.routing.executor import Execution, Executor
-from neural_gate.gateway.routing.policy import Router
+from neural_gate.gateway.routing.policy import Candidate, Router
 from neural_gate.gateway.streaming import DONE, ChunkBuilder, encode
+from neural_gate.gateway.tracing import TraceExporter
 
-# Used only when a client disconnects before the provider reports usage.
+# Rough figures for budget reservations, and for clients that disconnect before usage arrives.
 CHARS_PER_TOKEN = 4
+EXPECTED_OUTPUT_TOKENS = 512
 
 
 class ChatPipeline:
-    def __init__(self, router: Router, executor: Executor) -> None:
+    def __init__(
+        self,
+        router: Router,
+        executor: Executor,
+        rate_limiter: RateLimiter,
+        budget: BudgetGuard,
+        exporter: TraceExporter,
+    ) -> None:
         self._router = router
         self._executor = executor
+        self._rate_limiter = rate_limiter
+        self._budget = budget
+        self._exporter = exporter
+        self._detached: set[asyncio.Task[None]] = set()
 
     async def handle(
-        self, request: ChatCompletionRequest, team: TeamContext, chaos: frozenset[str], request_id: str
+        self,
+        request: ChatCompletionRequest,
+        team: TeamContext,
+        *,
+        chaos: frozenset[str],
+        request_id: str,
+        session_id: str = "",
     ) -> Response:
         started = time.perf_counter()
         trace = RequestTrace(
@@ -38,33 +64,42 @@ class ChatPipeline:
             team_name=team.team_name,
             requested_model=request.model,
             stream=request.stream,
+            session_id=session_id,
         )
-        strategy, candidates = self._router.plan(request.model, team, request.stream)
-        trace.strategy = strategy.value
         execution = Execution()
+        reservation: Reservation | None = None
         try:
+            limit = await self._rate_limiter.check(team)
+            request, trace.pii_redacted = redact_request(request)
+            strategy, candidates = self._router.plan(request.model, team, request.stream)
+            trace.strategy = strategy.value
+            reservation = await self._reserve(request, team, candidates)
+            call = {"chaos": chaos, "team_id": team.team_id}
+            limit_headers = limit.headers() if limit else {}
+
             if request.stream:
-                events = await self._executor.open_stream(
-                    request, candidates, execution, chaos=chaos, team_id=team.team_id
-                )
+                events = await self._executor.open_stream(request, candidates, execution, **call)
                 self._describe(trace, execution, started)
                 trace.first_token_ms = _elapsed_ms(started)
                 return StreamingResponse(
-                    self._stream(request, events, trace, started),
+                    self._stream(request, events, trace, reservation, started),
                     media_type="text/event-stream",
-                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", **_headers(trace)},
+                    headers={
+                        "Cache-Control": "no-cache",
+                        "X-Accel-Buffering": "no",
+                        **limit_headers,
+                        **_headers(trace),
+                    },
                 )
 
-            result = await self._executor.complete(
-                request, candidates, execution, chaos=chaos, team_id=team.team_id
-            )
-        except GatewayError as exc:
+            result = await self._executor.complete(request, candidates, execution, **call)
+        except BaseException as exc:
             self._describe(trace, execution, started)
-            self._finish(trace, None, started, error=exc.code or "error")
+            await self._finish(trace, reservation, None, started, exc)
             raise
 
         self._describe(trace, execution, started)
-        self._finish(trace, result.usage, started)
+        await self._finish(trace, reservation, result.usage, started)
         body = {
             "id": _completion_id(),
             "object": "chat.completion",
@@ -73,19 +108,28 @@ class ChatPipeline:
             "choices": [{"index": 0, "message": result.message, "finish_reason": result.finish_reason}],
             "usage": result.usage.as_openai(),
         }
-        return JSONResponse(body, headers=_headers(trace))
+        return JSONResponse(body, headers={**limit_headers, **_headers(trace)})
+
+    async def _reserve(
+        self, request: ChatCompletionRequest, team: TeamContext, candidates: list[Candidate]
+    ) -> Reservation:
+        expected = min(request.output_limit or EXPECTED_OUTPUT_TOKENS, EXPECTED_OUTPUT_TOKENS)
+        estimate = Usage(_prompt_tokens(request), expected)
+        cost = _cost(candidates[0].model.id, estimate) if candidates else 0
+        return await self._budget.reserve(team, estimate, cost)
 
     async def _stream(
         self,
         request: ChatCompletionRequest,
         events: AsyncIterator[StreamEvent],
         trace: RequestTrace,
+        reservation: Reservation,
         started: float,
     ) -> AsyncIterator[str]:
         chunks = ChunkBuilder(_completion_id(), int(time.time()), trace.model)
         usage: Usage | None = None
         output_chars = 0
-        error = "client_disconnected"
+        finished = False
         try:
             yield chunks.role()
             async for event in events:
@@ -96,23 +140,45 @@ class ChatPipeline:
                     yield chunk
             if usage and request.include_usage:
                 yield chunks.usage(usage)
-            error = ""
+            # Charge before the final event, so the client's next request sees the new total.
+            finished = True
+            await self._finish(trace, reservation, usage or _estimate(trace, request, output_chars), started)
             yield DONE
         except ProviderError as exc:
             # Too late to fall back. An error event with no [DONE] tells clients the answer is incomplete.
-            error = "stream_interrupted"
             logger.bind(provider=trace.provider).warning(f"Stream interrupted: {exc}")
-            yield encode(
-                GatewayError(
-                    502, "The provider stream was interrupted", error_type="server_error", code=error
-                ).body()
+            error = GatewayError(
+                502,
+                "The provider stream was interrupted",
+                error_type="server_error",
+                code="stream_interrupted",
             )
+            finished = True
+            usage = usage or _estimate(trace, request, output_chars)
+            await self._finish(trace, reservation, usage, started, error)
+            yield encode(error.body())
         finally:
-            await events.aclose()
-            if usage is None:
-                trace.usage_estimated = True
-                usage = _estimate_usage(request, output_chars)
-            self._finish(trace, usage, started, error=error)
+            if not finished:
+                # The client left and this task is being cancelled, so charge from a separate one.
+                usage = usage or _estimate(trace, request, output_chars)
+                self._detach(self._abandon(events, trace, reservation, usage, started))
+
+    async def _abandon(
+        self,
+        events: AsyncIterator[StreamEvent],
+        trace: RequestTrace,
+        reservation: Reservation,
+        usage: Usage,
+        started: float,
+    ) -> None:
+        """Record a stream the client stopped reading, then close the provider connection."""
+        await self._finish(trace, reservation, usage, started, GeneratorExit())
+        await events.aclose()
+
+    def _detach(self, work: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.create_task(work)
+        self._detached.add(task)
+        task.add_done_callback(self._detached.discard)
 
     @staticmethod
     def _describe(trace: RequestTrace, execution: Execution, started: float) -> None:
@@ -122,16 +188,37 @@ class ChatPipeline:
         trace.fallback = execution.fallback
         trace.overhead_ms = round(max(0.0, _elapsed_ms(started) - execution.provider_ms), 2)
 
-    @staticmethod
-    def _finish(trace: RequestTrace, usage: Usage | None, started: float, error: str = "") -> None:
+    async def _finish(
+        self,
+        trace: RequestTrace,
+        reservation: Reservation | None,
+        usage: Usage | None,
+        started: float,
+        error: BaseException | None = None,
+    ) -> None:
+        """Charge the team and hand the trace to the exporter. Runs once per request."""
         if usage is not None and trace.model:
             trace.prompt_tokens = usage.prompt_tokens
             trace.completion_tokens = usage.completion_tokens
-            trace.cost_micro_inr = cost_micro_inr(trace.model, usage.prompt_tokens, usage.completion_tokens)
+            trace.cost_micro_inr = _cost(trace.model, usage)
         trace.latency_ms = _elapsed_ms(started)
-        if error:
-            trace.status, trace.error = "error", error
+        if error is not None:
+            _describe_error(trace, error)
+        self._exporter.submit(trace)
         logger.bind(trace=trace.as_dict()).info("Chat request finished")
+        if reservation is not None:
+            await self._budget.settle(reservation, usage, trace.cost_micro_inr)
+
+
+def _describe_error(trace: RequestTrace, error: BaseException) -> None:
+    if isinstance(error, GatewayError):
+        trace.status = "error" if error.status_code >= 500 else "rejected"
+        trace.status_code = error.status_code
+        trace.error = error.code or "error"
+    elif isinstance(error, Exception):
+        trace.status, trace.status_code, trace.error = "error", 500, "internal_error"
+    else:  # cancelled: the client went away, which is not a platform error
+        trace.status, trace.status_code, trace.error = "rejected", 499, "client_disconnected"
 
 
 def _headers(trace: RequestTrace) -> dict[str, str]:
@@ -151,12 +238,24 @@ def _elapsed_ms(started: float) -> float:
     return round((time.perf_counter() - started) * 1000, 2)
 
 
+def _cost(model: str, usage: Usage) -> int:
+    return cost_micro_inr(model, usage.prompt_tokens, usage.completion_tokens)
+
+
 def _output_chars(event: StreamEvent) -> int:
     calls: list[dict[str, Any]] = event.delta.get("tool_calls") or []
     arguments = sum(len((call.get("function") or {}).get("arguments") or "") for call in calls)
     return len(event.delta.get("content") or "") + arguments
 
 
-def _estimate_usage(request: ChatCompletionRequest, output_chars: int) -> Usage:
-    prompt = json.dumps([m.model_dump(exclude_none=True) for m in request.messages], ensure_ascii=False)
-    return Usage(len(prompt) // CHARS_PER_TOKEN + 1, output_chars // CHARS_PER_TOKEN + 1)
+def _prompt_tokens(request: ChatCompletionRequest) -> int:
+    chars = sum(len(m.content) if isinstance(m.content, str) else 0 for m in request.messages)
+    parts = [p for m in request.messages if isinstance(m.content, list) for p in m.content]
+    chars += sum(len(part.get("text") or "") for part in parts)
+    chars += len(json.dumps(request.tools)) if request.tools else 0
+    return chars // CHARS_PER_TOKEN + 1
+
+
+def _estimate(trace: RequestTrace, request: ChatCompletionRequest, output_chars: int) -> Usage:
+    trace.usage_estimated = True
+    return Usage(_prompt_tokens(request), output_chars // CHARS_PER_TOKEN + 1)

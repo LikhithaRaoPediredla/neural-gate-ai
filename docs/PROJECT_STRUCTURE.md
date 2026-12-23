@@ -44,7 +44,7 @@ neural-gate-ai/
 │   │   ├── auth.py               API key to team, cached in memory
 │   │   ├── errors.py             OpenAI-format error responses
 │   │   ├── prompts.py            finds the live prompt version
-│   │   ├── limits/               rate_limit.py, budget.py, *.lua
+│   │   ├── limits/               rate_limit.py, budget.py
 │   │   ├── guardrails/           input.py, topics.py, output.py, json_schema.py
 │   │   ├── cache/                embedder.py, key.py, store.py
 │   │   ├── routing/              policy.py, executor.py, resilience.py, chaos.py
